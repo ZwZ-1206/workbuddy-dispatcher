@@ -129,4 +129,4 @@ args = ["/absolute/path/to/workbuddy-dispatcher/src/index.mjs"]
 
 ## License
 
-[MIT](./LICENSE)
+[MIT](./LICENSE) · 完整演进记录见 [CHANGELOG.md](./CHANGELOG.md)

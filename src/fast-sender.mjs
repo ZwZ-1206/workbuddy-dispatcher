@@ -106,6 +106,7 @@ function runWin32InvisibleSend({ promptFile, exePath, edition = "cn", newChat = 
 
   const psScript = `
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName System.Windows.Forms
 
 Add-Type @"
@@ -119,6 +120,15 @@ public class FastWin32 {
     public uint dwTime;
   }
 
+  [StructLayout(LayoutKind.Sequential)]
+  public struct RECT { public int Left, Top, Right, Bottom; }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct POINT { public int X, Y; }
+
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+  [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT lpPoint);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
   [DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
@@ -193,7 +203,7 @@ if ($hWb -eq [IntPtr]::Zero) {
     if ($hWb -ne [IntPtr]::Zero) { break }
   }
   if ($hWb -eq [IntPtr]::Zero) { throw 'Timed out waiting for WorkBuddy main window' }
-  Start-Sleep -Milliseconds 1800
+  Start-Sleep -Milliseconds 4800
 }
 
 # 3. Backup user clipboard losslessly
@@ -202,6 +212,8 @@ $savedClipText = if ($hadClipText) { [System.Windows.Forms.Clipboard]::GetText()
 $promptText = [System.IO.File]::ReadAllText('${escapedPrompt}', [System.Text.Encoding]::UTF8)
 
 $hPrev = [FastWin32]::GetForegroundWindow()
+$savedPt = New-Object FastWin32+POINT
+[FastWin32]::GetCursorPos([ref]$savedPt) | Out-Null
 $sameWindow = ($hPrev -eq $hWb)
 $wasMin = [FastWin32]::IsIconic($hWb)
 $origEx = [FastWin32]::GetWindowLong($hWb, [FastWin32]::GWL_EXSTYLE)
@@ -218,23 +230,38 @@ try {
     [FastWin32]::SetLayeredWindowAttributes($hWb, 0, 0, [FastWin32]::LWA_ALPHA) | Out-Null
     if ($wasMin) {
       [FastWin32]::ShowWindow($hWb, [FastWin32]::SW_RESTORE) | Out-Null
-      Start-Sleep -Milliseconds 80
+      Start-Sleep -Milliseconds 100
     }
     [FastWin32]::ForceForeground($hWb)
-    Start-Sleep -Milliseconds 90
+    Start-Sleep -Milliseconds 100
   }
+
+  $wbRect = New-Object FastWin32+RECT
+  [FastWin32]::GetWindowRect($hWb, [ref]$wbRect) | Out-Null
+  $wbW = $wbRect.Right - $wbRect.Left
+  $wbH = $wbRect.Bottom - $wbRect.Top
 
   if (${newChat ? "$true" : "$false"}) {
     [System.Windows.Forms.SendKeys]::SendWait('^n')
-    Start-Sleep -Milliseconds 220
+    Start-Sleep -Milliseconds 260
+    # Ensure input box focus on the new-task landing view (center-upper composer)
+    if ($wbW -gt 400 -and $wbH -gt 300) {
+      $inX = [int]($wbRect.Left + $wbW * 0.58)
+      $inY = [int]($wbRect.Top + $wbH * 0.42)
+      [FastWin32]::SetCursorPos($inX, $inY) | Out-Null
+      [FastWin32]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+      [FastWin32]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+      Start-Sleep -Milliseconds 80
+    }
   }
 
   [System.Windows.Forms.SendKeys]::SendWait('^v')
-  Start-Sleep -Milliseconds 120
+  Start-Sleep -Milliseconds 140
   [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
-  Start-Sleep -Milliseconds 90
+  Start-Sleep -Milliseconds 100
 }
 finally {
+  [FastWin32]::SetCursorPos($savedPt.X, $savedPt.Y) | Out-Null
   if (-not $sameWindow) {
     if ($hPrev -ne [IntPtr]::Zero) {
       [FastWin32]::ForceForeground($hPrev)
@@ -259,9 +286,10 @@ finally {
 @{ ok = $true; launched = $launched; wasMinimized = $wasMin; sameWindow = $sameWindow } | ConvertTo-Json -Compress
 `;
 
+  const encoded = Buffer.from(psScript, "utf16le").toString("base64");
   const out = execFileSync(
     "powershell.exe",
-    ["-NoProfile", "-NonInteractive", "-STA", "-Command", psScript],
+    ["-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", encoded],
     { encoding: "utf8", windowsHide: true, timeout: 30_000 }
   ).trim();
 
@@ -279,6 +307,7 @@ function checkAndConfirmCreditBannerBackground({ edition = "cn" } = {}) {
   const procPattern = edition === "ai" ? "WorkBuddyAI*" : "WorkBuddy*";
   const psOcr = `
 $ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 
@@ -410,9 +439,10 @@ finally {
 `;
 
   try {
+    const encoded = Buffer.from(psOcr, "utf16le").toString("base64");
     const out = execFileSync(
       "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-Command", psOcr],
+      ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
       { encoding: "utf8", windowsHide: true, timeout: 12_000 }
     ).trim();
     const last = out.split(/\r?\n/).filter(Boolean).pop() || "{}";

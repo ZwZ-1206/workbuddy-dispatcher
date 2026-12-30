@@ -252,6 +252,7 @@ function runOfflineOcrCheckinFallback() {
   if (process.platform !== "win32") return { status: "UNSUPPORTED_OS" };
   const psScript = `
 $ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 
@@ -271,6 +272,7 @@ public class CheckinOcrWin {
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
   [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
@@ -287,8 +289,17 @@ $proc = Get-Process -Name 'WorkBuddy*' -ErrorAction SilentlyContinue |
   Select-Object -First 1
 if (-not $proc) { '{"status":"NO_WINDOW"}'; exit 0 }
 $hWb = $proc.MainWindowHandle
-if ([CheckinOcrWin]::IsIconic($hWb)) { '{"status":"MINIMIZED_SKIP"}'; exit 0 }
+$wasIconic = [CheckinOcrWin]::IsIconic($hWb)
+$origExRestore = [CheckinOcrWin]::GetWindowLong($hWb, -20)
+$hadLayeredRestore = (($origExRestore -band 0x80000) -ne 0)
+if ($wasIconic) {
+  if (-not $hadLayeredRestore) { [CheckinOcrWin]::SetWindowLong($hWb, -20, ($origExRestore -bor 0x80000)) | Out-Null }
+  [CheckinOcrWin]::SetLayeredWindowAttributes($hWb, 0, 0, 2) | Out-Null
+  [CheckinOcrWin]::ShowWindow($hWb, 4) | Out-Null
+  Start-Sleep -Milliseconds 450
+}
 
+try {
 $rect = New-Object CheckinOcrWin+RECT
 [CheckinOcrWin]::GetWindowRect($hWb, [ref]$rect) | Out-Null
 $w = $rect.Right - $rect.Left
@@ -330,12 +341,13 @@ function Scan-Card {
 
 $scan = Scan-Card
 $fullTxt = ($scan.ocr.Text -replace '\\s+', '')
+$safeTxt = ($fullTxt.Substring(0, [Math]::Min(60, $fullTxt.Length))) -replace '["\\\\]', ''
 if ($fullTxt -match '邀好友|去邀约|年末信|年度回顾|成长计划') {
-  '{"status":"PROMO_CARD_VISIBLE","text":"' + ($fullTxt.Substring(0, [Math]::Min(40, $fullTxt.Length))) + '"}'
+  '{"status":"PROMO_CARD_VISIBLE","text":"' + $safeTxt + '"}'
   exit 0
 }
-if (($fullTxt -match '加油站|签到|100积分|每日') -and ($fullTxt -match '立即领取')) {
-  $btnLine = $scan.ocr.Lines | Where-Object { ($_.Text -replace '\\s+','') -match '立即领取' } | Select-Object -First 1
+if (($fullTxt -match '加油站|签到|100积分|每日') -and ($fullTxt -match '立即领取|立即取|去领取|领取')) {
+  $btnLine = $scan.ocr.Lines | Where-Object { ($_.Text -replace '\\s+','') -match '立即领取|立即取|去领取|领取' } | Select-Object -Last 1
   if ($btnLine) {
     $minX = 999999; $minY = 999999; $maxX = 0; $maxY = 0
     foreach ($wd in $btnLine.Words) {
@@ -348,7 +360,7 @@ if (($fullTxt -match '加油站|签到|100积分|每日') -and ($fullTxt -match 
     $cx = [int]($rect.Left + ($minX + $maxX) / 2)
     $cy = [int]($rect.Top + $scan.cropY + ($minY + $maxY) / 2)
     if (${DRY_RUN ? "$true" : "$false"}) {
-      '{"status":"DRY_RUN_OCR_FOUND"}'
+      '{"status":"DRY_RUN_OCR_FOUND","text":"' + $safeTxt + '"}'
       exit 0
     }
     $hPrev = [CheckinOcrWin]::GetForegroundWindow()
@@ -372,16 +384,24 @@ if (($fullTxt -match '加油站|签到|100积分|每日') -and ($fullTxt -match 
       [CheckinOcrWin]::SetLayeredWindowAttributes($hWb, 0, 255, 2) | Out-Null
       if (-not $hadLayered) { [CheckinOcrWin]::SetWindowLong($hWb, -20, $origEx) | Out-Null }
     }
-    '{"status":"CLAIMED_VIA_OCR"}'
+    '{"status":"CLAIMED_VIA_OCR","text":"' + $safeTxt + '"}'
     exit 0
   }
 }
-'{"status":"ALREADY_CLAIMED_OR_ABSENT"}'
+'{"status":"ALREADY_CLAIMED_OR_ABSENT","text":"' + $safeTxt + '"}'
+} finally {
+  if ($wasIconic) {
+    [CheckinOcrWin]::ShowWindow($hWb, 6) | Out-Null
+    [CheckinOcrWin]::SetLayeredWindowAttributes($hWb, 0, 255, 2) | Out-Null
+    if (-not $hadLayeredRestore) { [CheckinOcrWin]::SetWindowLong($hWb, -20, $origExRestore) | Out-Null }
+  }
+}
 `;
   try {
+    const encoded = Buffer.from(psScript, "utf16le").toString("base64");
     const out = execFileSync(
       "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-Command", psScript],
+      ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
       { encoding: "utf8", windowsHide: true, timeout: 15_000 }
     ).trim();
     const last = out.split(/\r?\n/).filter(Boolean).pop() || "{}";
@@ -437,9 +457,23 @@ async function main() {
       launchedByScript = true;
       startEarlyMinimizeWatcher();
 
-      mainPage = await waitForMainPage(45000);
+      mainPage = await waitForMainPage(8000);
       if (!mainPage) {
-        throw new Error(`等待 WorkBuddy CDP(${CDP_PORT}) 页面超时 (45s)`);
+        log(`FALLBACK: 启动后 8s 未检测到 CDP ${CDP_PORT}（5.14.2+ 封禁），等待界面渲染后切换后台离线 OCR 引擎...`);
+        await sleep(3000);
+        const ocrRes = runOfflineOcrCheckinFallback();
+        log(`OCR_RESULT: ${JSON.stringify(ocrRes)}`);
+        if (!DRY_RUN && ocrRes?.status === "CLAIMED_VIA_OCR") {
+          writeState({
+            lastSuccessDate: today,
+            lastStatus: ocrRes.status,
+            lastRunAt: localNowStr(),
+            updatedAt: localNowStr()
+          });
+        } else if (!DRY_RUN) {
+          writeState({ lastStatus: ocrRes?.status || "OCR_SKIP", lastRunAt: localNowStr() });
+        }
+        return;
       }
       log("LAUNCH: WorkBuddy 主页面已就绪，等待界面和轮播卡片渲染...");
     } else {

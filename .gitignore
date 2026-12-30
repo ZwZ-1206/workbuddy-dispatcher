@@ -1,0 +1,22 @@
+node_modules/
+npm-debug.log*
+*.log
+
+# Generated analysis reports
+*report.md
+workbuddy_report.md
+
+# Environment & credentials
+.env
+.env.*
+*.pem
+*.key
+*credentials*
+*secret*
+*token*
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

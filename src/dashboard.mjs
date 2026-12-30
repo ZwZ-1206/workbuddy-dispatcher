@@ -1,4 +1,5 @@
 import http from "node:http";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,7 +7,15 @@ import { fileURLToPath } from "node:url";
 import { loadConsoleConfig, saveConsoleConfig } from "./console-config.mjs";
 import { resolveWorkBuddyInstall } from "./config.mjs";
 import { reconnectWorkBuddyCdp } from "./cdp-sender.mjs";
-import { getCheckinStatus, configureCheckin, runCheckinNow } from "./checkin-scheduler.mjs";
+import { probeFastDesktopStatusAsync } from "./fast-sender.mjs";
+import {
+  probeChildSessionStatus,
+  startChildSessionHost,
+  openChildSessionWorkplace,
+  captureChildSessionFrame,
+  performChildSessionAction
+} from "./child-session-sender.mjs";
+import { getCheckinStatusAsync, configureCheckin, runCheckinNow } from "./checkin-scheduler.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONSOLE_HTML_PATH = path.resolve(__dirname, "..", "dist", "console-app.html");
@@ -383,9 +392,26 @@ setInterval(() => {
   }
 }, 100);
 
+let wbAuthKey = "";
+try {
+  const m = String(window.location.hash || "").match(/(?:^#|&)k=([a-f0-9]+)/i);
+  if (m && m[1]) {
+    wbAuthKey = m[1];
+    try { sessionStorage.setItem("wb_auth_key", wbAuthKey); } catch {}
+    try { window.history.replaceState(null, "", window.location.pathname + window.location.search); } catch {}
+  } else {
+    try { wbAuthKey = sessionStorage.getItem("wb_auth_key") || ""; } catch {}
+  }
+} catch {}
+
 function connectSse() {
   const conn = document.getElementById("conn");
-  const es = new EventSource("/events");
+  if (!wbAuthKey) {
+    conn.textContent = "缺少访问密钥 (#k=...)";
+    conn.className = "conn";
+    return;
+  }
+  const es = new EventSource("/events?k=" + encodeURIComponent(wbAuthKey));
   es.onopen = () => {
     conn.textContent = "SSE 实时已连接";
     conn.className = "conn live";
@@ -402,7 +428,12 @@ function connectSse() {
   };
 }
 
-fetch("/api/state").then((r) => r.json()).then((d) => { appState = d; render(); }).catch(() => {});
+if (wbAuthKey) {
+  fetch("/api/state", { headers: { "X-WB-Key": wbAuthKey } })
+    .then((r) => r.json())
+    .then((d) => { appState = d; render(); })
+    .catch(() => {});
+}
 connectSse();
 </script>
 </body>
@@ -447,8 +478,16 @@ export async function startDashboard(env = process.env) {
     }
   };
 
-  function getSnapshot() {
+  async function getSnapshot() {
     const cfg = loadConsoleConfig();
+    const install = resolveWorkBuddyInstall();
+    const [childSession, fastProbe, checkin] = await Promise.all([
+      probeChildSessionStatus(false),
+      install.backend === "desktop-fast" || install.backend === "desktop-childsession"
+        ? probeFastDesktopStatusAsync(install.edition, install.desktopExePath)
+        : Promise.resolve(null),
+      getCheckinStatusAsync(false)
+    ]);
     const enrichedActive = state.activeTasks.map((t) => {
       let reportExists = false;
       let reportBytes = 0;
@@ -471,7 +510,12 @@ export async function startDashboard(env = process.env) {
       history: state.history,
       meta: state.meta,
       config: cfg,
-      checkin: getCheckinStatus(false),
+      backend: install.backend,
+      edition: install.edition,
+      childSession,
+      fastReady: Boolean(fastProbe?.ok),
+      fastRunning: Boolean(fastProbe?.running),
+      checkin,
       serverScriptPath: SERVER_SCRIPT_PATH,
       liveDashboard: {
         status: state.status,
@@ -486,14 +530,18 @@ export async function startDashboard(env = process.env) {
 
   function broadcast() {
     if (sseClients.size === 0) return;
-    const payload = `event: state\ndata: ${JSON.stringify(getSnapshot())}\n\n`;
-    for (const res of sseClients) {
-      try {
-        res.write(payload);
-      } catch {
-        sseClients.delete(res);
-      }
-    }
+    getSnapshot()
+      .then((snap) => {
+        const payload = `event: state\ndata: ${JSON.stringify(snap)}\n\n`;
+        for (const res of sseClients) {
+          try {
+            res.write(payload);
+          } catch {
+            sseClients.delete(res);
+          }
+        }
+      })
+      .catch(() => {});
   }
 
   function loadConsoleHtml() {
@@ -505,8 +553,77 @@ export async function startDashboard(env = process.env) {
     return renderDashboardHtml();
   }
 
-  const server = http.createServer((req, res) => {
-    const urlPath = (req.url || "/").split("?")[0];
+  const authKey = crypto.randomBytes(16).toString("hex");
+  const authKeyBuf = Buffer.from(authKey, "utf8");
+  let boundPort = null;
+
+  function isValidAuthKey(candidate) {
+    if (typeof candidate !== "string" || !candidate) return false;
+    const candBuf = Buffer.from(candidate, "utf8");
+    if (candBuf.length !== authKeyBuf.length) return false;
+    return crypto.timingSafeEqual(candBuf, authKeyBuf);
+  }
+
+  function isValidLoopbackHost(req) {
+    const host = String(req.headers?.host || "").trim().toLowerCase();
+    if (!host) return false;
+    if (boundPort !== null) {
+      return host === `127.0.0.1:${boundPort}` || host === `localhost:${boundPort}`;
+    }
+    return /^(?:127\.0\.0\.1|localhost)(?::\d+)?$/.test(host);
+  }
+
+  function isValidLoopbackOrigin(req) {
+    const origin = String(req.headers?.origin || "").trim().toLowerCase();
+    if (!origin) return true; // Same-origin GET or non-browser client
+    if (boundPort !== null) {
+      return origin === `http://127.0.0.1:${boundPort}` || origin === `http://localhost:${boundPort}`;
+    }
+    return false;
+  }
+
+  function isSafeFetchSite(req) {
+    const sfs = String(req.headers?.["sec-fetch-site"] || "").trim().toLowerCase();
+    if (!sfs) return true;
+    return sfs === "same-origin" || sfs === "none";
+  }
+
+  function readJsonBody(req, limitBytes = 32768) {
+    return new Promise((resolve, reject) => {
+      const chunks = [];
+      let bytes = 0;
+      req.on("data", (c) => {
+        bytes += c.length;
+        if (bytes <= limitBytes) chunks.push(c);
+      });
+      req.on("error", reject);
+      req.on("end", () => {
+        try {
+          resolve(JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}"));
+        } catch (err) {
+          reject(err);
+        }
+      });
+    });
+  }
+
+  async function handleRequest(req, res) {
+    // Strict DNS-rebinding & exact-port same-origin protection for local loopback API
+    if (!isValidLoopbackHost(req) || !isValidLoopbackOrigin(req)) {
+      res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Forbidden: invalid Host or Origin");
+      return;
+    }
+
+    let urlObj;
+    try {
+      urlObj = new URL(req.url || "/", "http://127.0.0.1");
+    } catch {
+      res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Bad Request");
+      return;
+    }
+    const urlPath = urlObj.pathname;
 
     if (req.method === "GET" && (urlPath === "/" || urlPath === "/index.html")) {
       res.writeHead(200, {
@@ -515,6 +632,24 @@ export async function startDashboard(env = process.env) {
         "Cache-Control": "no-store"
       });
       res.end(loadConsoleHtml());
+      return;
+    }
+
+    // All API and SSE endpoints require same-origin fetch metadata + per-process X-WB-Key (or ?k= for EventSource)
+    if (!isSafeFetchSite(req)) {
+      res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Forbidden: cross-site request");
+      return;
+    }
+    const providedKey =
+      String(req.headers?.["x-wb-key"] || "").trim() ||
+      (req.method === "GET" && urlPath === "/events" ? String(urlObj.searchParams.get("k") || "").trim() : "");
+    if (!isValidAuthKey(providedKey)) {
+      res.writeHead(401, {
+        "Content-Type": "application/json; charset=utf-8",
+        "X-Content-Type-Options": "nosniff"
+      });
+      res.end(JSON.stringify({ ok: false, error: "unauthorized" }));
       return;
     }
 
@@ -529,52 +664,38 @@ export async function startDashboard(env = process.env) {
     }
 
     if (req.method === "POST" && urlPath === "/api/config") {
-      const chunks = [];
-      let bytes = 0;
-      req.on("data", (c) => {
-        bytes += c.length;
-        if (bytes < 32768) chunks.push(c);
-      });
-      req.on("end", () => {
-        try {
-          const patch = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
-          const saved = saveConsoleConfig(patch);
-          broadcast();
-          res.writeHead(200, {
-            "Content-Type": "application/json; charset=utf-8",
-            "X-Content-Type-Options": "nosniff"
-          });
-          res.end(JSON.stringify({ ok: true, config: saved, state: getSnapshot() }));
-        } catch (err) {
-          res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
-          res.end(JSON.stringify({ ok: false, error: err.message }));
-        }
-      });
+      try {
+        const patch = await readJsonBody(req, 32768);
+        const saved = saveConsoleConfig(patch);
+        broadcast();
+        const snap = await getSnapshot();
+        res.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "X-Content-Type-Options": "nosniff"
+        });
+        res.end(JSON.stringify({ ok: true, config: saved, state: snap }));
+      } catch (err) {
+        if (!res.headersSent) res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
       return;
     }
 
     if (req.method === "POST" && urlPath === "/api/checkin") {
-      const chunks = [];
-      let bytes = 0;
-      req.on("data", (c) => {
-        bytes += c.length;
-        if (bytes < 32768) chunks.push(c);
-      });
-      req.on("end", () => {
-        try {
-          const patch = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
-          const saved = configureCheckin(patch);
-          broadcast();
-          res.writeHead(200, {
-            "Content-Type": "application/json; charset=utf-8",
-            "X-Content-Type-Options": "nosniff"
-          });
-          res.end(JSON.stringify({ ok: true, checkin: saved, state: getSnapshot() }));
-        } catch (err) {
-          res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
-          res.end(JSON.stringify({ ok: false, error: err.message }));
-        }
-      });
+      try {
+        const patch = await readJsonBody(req, 32768);
+        const saved = await configureCheckin(patch);
+        broadcast();
+        const snap = await getSnapshot();
+        res.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "X-Content-Type-Options": "nosniff"
+        });
+        res.end(JSON.stringify({ ok: true, checkin: saved, state: snap }));
+      } catch (err) {
+        if (!res.headersSent) res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
       return;
     }
 
@@ -587,52 +708,120 @@ export async function startDashboard(env = process.env) {
         });
         res.end(JSON.stringify(result));
       } catch (err) {
-        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+        if (!res.headersSent) res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({ ok: false, error: err.message }));
       }
       return;
     }
 
     if (req.method === "POST" && urlPath === "/api/cdp/reconnect") {
-      const install = resolveWorkBuddyInstall();
-      reconnectWorkBuddyCdp({
-        port: install.cdpPort,
-        exePath: install.desktopExePath,
-        edition: install.edition
-      })
-        .then((r) => {
-          broadcast();
-          res.writeHead(200, {
-            "Content-Type": "application/json; charset=utf-8",
-            "X-Content-Type-Options": "nosniff"
-          });
-          res.end(JSON.stringify({ ok: true, ...r, state: getSnapshot() }));
-        })
-        .catch((err) => {
-          res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
-          res.end(JSON.stringify({ ok: false, error: err.message }));
+      try {
+        const install = resolveWorkBuddyInstall();
+        const r = await reconnectWorkBuddyCdp({
+          port: install.cdpPort,
+          exePath: install.desktopExePath,
+          edition: install.edition
         });
+        broadcast();
+        const snap = await getSnapshot();
+        res.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "X-Content-Type-Options": "nosniff"
+        });
+        res.end(JSON.stringify({ ok: true, ...r, state: snap }));
+      } catch (err) {
+        if (!res.headersSent) res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
       return;
     }
 
-    if (req.method === "GET" && urlPath === "/api/state") {
+    if (req.method === "POST" && urlPath === "/api/child/start") {
+      try {
+        const result = await startChildSessionHost();
+        broadcast();
+        const snap = await getSnapshot();
+        res.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "X-Content-Type-Options": "nosniff"
+        });
+        res.end(JSON.stringify({ ok: true, ...result, state: snap }));
+      } catch (err) {
+        if (!res.headersSent) res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+      return;
+    }
+
+    if (req.method === "GET" && urlPath === "/api/child/frame") {
+      const force = urlObj.searchParams.get("force") === "1";
+      const sinceRev = Number(urlObj.searchParams.get("sinceRev") || 0) || 0;
+      const frame = await captureChildSessionFrame({ maxWidth: 960, quality: 74, force, sinceRev });
       res.writeHead(200, {
         "Content-Type": "application/json; charset=utf-8",
         "X-Content-Type-Options": "nosniff",
         "Cache-Control": "no-store"
       });
-      res.end(JSON.stringify(getSnapshot()));
+      res.end(JSON.stringify(frame));
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/child/action") {
+      try {
+        const body = await readJsonBody(req, 16384);
+        const install = resolveWorkBuddyInstall();
+        const result = await performChildSessionAction({
+          ...body,
+          edition: install.edition,
+          exePath: install.desktopExePath
+        });
+        res.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "X-Content-Type-Options": "nosniff"
+        });
+        res.end(JSON.stringify(result));
+      } catch (err) {
+        if (!res.headersSent) res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/child/workplace") {
+      try {
+        const result = await openChildSessionWorkplace();
+        res.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "X-Content-Type-Options": "nosniff"
+        });
+        res.end(JSON.stringify(result));
+      } catch (err) {
+        if (!res.headersSent) res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+      return;
+    }
+
+    if (req.method === "GET" && urlPath === "/api/state") {
+      const snap = await getSnapshot();
+      res.writeHead(200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "no-store"
+      });
+      res.end(JSON.stringify(snap));
       return;
     }
 
     if (req.method === "GET" && urlPath === "/events") {
+      const snap = await getSnapshot();
       res.writeHead(200, {
         "Content-Type": "text/event-stream; charset=utf-8",
         "Cache-Control": "no-cache, no-transform",
         "Connection": "keep-alive",
         "X-Content-Type-Options": "nosniff"
       });
-      res.write(`event: state\ndata: ${JSON.stringify(getSnapshot())}\n\n`);
+      res.write(`event: state\ndata: ${JSON.stringify(snap)}\n\n`);
       sseClients.add(res);
       req.on("close", () => {
         sseClients.delete(res);
@@ -642,10 +831,18 @@ export async function startDashboard(env = process.env) {
 
     res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
     res.end("Not Found");
+  }
+
+  const server = http.createServer((req, res) => {
+    handleRequest(req, res).catch(() => {
+      try {
+        if (!res.headersSent) res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("Internal Server Error");
+      } catch {}
+    });
   });
 
   // Try basePort .. basePort + PORT_SCAN_SPAN
-  let boundPort = null;
   for (let offset = 0; offset <= PORT_SCAN_SPAN; offset++) {
     const candidate = basePort + offset;
     const res = await tryListen(server, candidate);
@@ -664,6 +861,7 @@ export async function startDashboard(env = process.env) {
   }
 
   state.meta.url = `http://127.0.0.1:${boundPort}`;
+  const authedUrl = `http://127.0.0.1:${boundPort}/#k=${authKey}`;
 
   const heartbeat = setInterval(() => {
     for (const res of sseClients) {
@@ -756,7 +954,9 @@ export async function startDashboard(env = process.env) {
   return {
     enabled: true,
     port: boundPort,
-    url: state.meta.url,
+    url: authedUrl,
+    baseUrl: state.meta.url,
+    authKey,
     historyFile,
     getSnapshot,
     broadcast,

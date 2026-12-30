@@ -4,13 +4,13 @@ import path from "node:path";
 
 export const VALID_BRAINS = ["antigravity", "dsh", "claude-code", "codex", "cursor", "workbuddy"];
 export const VALID_EDITIONS = ["cn", "ai"];
-export const VALID_BACKENDS = ["fast", "cdp", "cli"];
+export const VALID_BACKENDS = ["child", "fast", "cdp", "cli"];
 export const VALID_TIERS = ["free", "flagship"];
 
 export const DEFAULT_CONSOLE_CONFIG = {
   brain: "antigravity",
   workerEdition: "cn",
-  backend: "fast",
+  backend: "child",
   defaultTier: "free",
   maxConcurrent: 4,
   antiRecursion: false,
@@ -60,7 +60,7 @@ export function normalizeConsoleConfig(raw = {}) {
     antiRecursionLocked: isSelfBrain,
     autoConfirmCredits,
     cdpPort,
-    updatedAt: Number(raw.updatedAt) || Date.now()
+    updatedAt: Number(raw.updatedAt) || 0
   };
 }
 

@@ -1,7 +1,7 @@
 {
   "name": "workbuddy-dispatcher",
-  "version": "1.6.0",
-  "description": "Local stdio MCP server and glassmorphic control console for dispatching heavy coding/research tasks to WorkBuddy or CodeBuddy (desktop-fast invisible paste + offline OCR, Electron CDP, and headless CLI)",
+  "version": "2.0.0",
+  "description": "Local stdio MCP server and glassmorphic control console with embedded live viewport for dispatching heavy tasks to WorkBuddy/CodeBuddy via zero-focus Windows Child Sessions (with Win11 Home fallback, Electron CDP, and headless CLI)",
   "license": "MIT",
   "type": "module",
   "main": "src/index.mjs",

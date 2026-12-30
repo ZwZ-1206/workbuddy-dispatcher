@@ -17,59 +17,13 @@ import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { resolveDesktopWorkBuddyExe } from "./config.mjs";
+import { acquireIgnitionLock } from "./child-session-sender.mjs";
 
 const IS_WIN = process.platform === "win32";
 const DEFAULT_CDP_PORT = Number(process.env.WORKBUDDY_CDP_PORT) || 9222;
-const IGNITION_LOCK_DIR = path.join(os.homedir(), ".workbuddy-dispatcher");
-const IGNITION_LOCK_FILE = path.join(IGNITION_LOCK_DIR, "ignition.lock");
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
-}
-
-/**
- * Cross-process atomic file lock for the short CDP "ignition window"
- * (click New Task -> insertText -> click Send -> confirm running / auto-click credit banner).
- * Enables staggered parallel fan-out from one or multiple Antigravity conversations
- * without ever colliding on WorkBuddy's single input box.
- */
-async function acquireIgnitionLock({ waitMs = 60_000, staleMs = 45_000 } = {}) {
-  fs.mkdirSync(IGNITION_LOCK_DIR, { recursive: true });
-  const t0 = Date.now();
-  const deadline = t0 + waitMs;
-
-  while (Date.now() < deadline) {
-    try {
-      const fd = fs.openSync(IGNITION_LOCK_FILE, "wx");
-      try {
-        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, acquiredAt: Date.now() }), "utf8");
-      } finally {
-        fs.closeSync(fd);
-      }
-      let released = false;
-      return {
-        waitedMs: Date.now() - t0,
-        release() {
-          if (released) return;
-          released = true;
-          try { fs.unlinkSync(IGNITION_LOCK_FILE); } catch {}
-        }
-      };
-    } catch (err) {
-      if (err?.code !== "EEXIST") throw err;
-      // Reclaim stale lock left behind by a crashed process
-      try {
-        const st = fs.statSync(IGNITION_LOCK_FILE);
-        if (Date.now() - st.mtimeMs > staleMs) {
-          fs.unlinkSync(IGNITION_LOCK_FILE);
-          continue;
-        }
-      } catch {}
-      await sleep(350);
-    }
-  }
-
-  throw new Error(`Timed out waiting ${Math.round(waitMs / 1000)}s for WorkBuddy CDP ignition lock`);
 }
 
 /**
@@ -240,6 +194,7 @@ function launchWorkBuddyDetached(exePath, port) {
     detached: true,
     stdio: "ignore"
   });
+  child.on("error", () => {});
   child.unref();
 }
 

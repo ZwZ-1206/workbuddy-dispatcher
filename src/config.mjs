@@ -1,11 +1,19 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
 import { loadConsoleConfig } from "./console-config.mjs";
 
+const execFileP = promisify(execFile);
 const IS_WIN = process.platform === "win32";
 const IS_MAC = process.platform === "darwin";
+
+const DESKTOP_EXE_CACHE_MISS_MS = 60_000;
+const STANDALONE_CLI_CACHE_MS = 60_000;
+const desktopExeCache = new Map();
+const desktopRegistryInFlight = new Map();
+let standaloneCliCache = { value: undefined, at: 0 };
 
 export const DEFAULT_TIERS = {
   cn: {
@@ -32,10 +40,9 @@ function firstExisting(candidates) {
 }
 
 /**
- * Query Windows Uninstall registry keys to locate WorkBuddy Desktop executable
- * without hardcoding any custom install directory or username.
+ * Async Windows Uninstall registry lookup (never blocks the MCP event loop).
  */
-function findWindowsDesktopExeFromRegistry(edition = "cn") {
+async function findWindowsDesktopExeFromRegistryAsync(edition = "cn") {
   if (!IS_WIN) return null;
   const psScript = `
 $roots = @(
@@ -60,22 +67,56 @@ foreach ($it in $items) {
 }
 `;
   try {
-    const out = execFileSync(
+    const { stdout } = await execFileP(
       "powershell.exe",
       ["-NoProfile", "-NonInteractive", "-Command", psScript],
       { encoding: "utf8", windowsHide: true, timeout: 6000 }
-    ).trim();
+    );
+    const out = String(stdout || "").trim();
     if (out && fs.existsSync(out)) return out;
   } catch {}
   return null;
 }
 
+function scheduleRegistryExeRefresh(cacheKey) {
+  if (!IS_WIN) return Promise.resolve(null);
+  if (desktopRegistryInFlight.has(cacheKey)) {
+    return desktopRegistryInFlight.get(cacheKey);
+  }
+  const p = findWindowsDesktopExeFromRegistryAsync(cacheKey)
+    .then((found) => {
+      desktopExeCache.set(cacheKey, { path: found || null, at: Date.now() });
+      return found || null;
+    })
+    .catch(() => {
+      desktopExeCache.set(cacheKey, { path: null, at: Date.now() });
+      return null;
+    })
+    .finally(() => {
+      if (desktopRegistryInFlight.get(cacheKey) === p) {
+        desktopRegistryInFlight.delete(cacheKey);
+      }
+    });
+  desktopRegistryInFlight.set(cacheKey, p);
+  return p;
+}
+
 /**
- * Auto-detect Desktop WorkBuddy executable (zero hardcoded personal paths).
+ * Non-blocking startup warmup for custom-path Windows installations.
+ */
+export function warmupDesktopExeCache(env = process.env) {
+  if (!IS_WIN) return Promise.resolve();
+  resolveDesktopWorkBuddyExe("cn", env);
+  return desktopRegistryInFlight.get("cn") || Promise.resolve();
+}
+
+/**
+ * Auto-detect Desktop WorkBuddy executable (zero hardcoded personal paths, zero hot-path sync PS).
  * Priority:
  * 1. Explicit `WORKBUDDY_EXE_PATH` env var
- * 2. Windows Uninstall registry (handles any custom install location)
+ * 2. Cached valid hit (no TTL expiry — validated via instant fs.existsSync)
  * 3. Standard OS default install locations
+ * 4. Background async Windows Uninstall registry scan for custom install directories
  */
 export function resolveDesktopWorkBuddyExe(edition = "cn", env = process.env) {
   if (env.WORKBUDDY_EXE_PATH) {
@@ -83,10 +124,20 @@ export function resolveDesktopWorkBuddyExe(edition = "cn", env = process.env) {
     if (fs.existsSync(explicit)) return explicit;
   }
 
-  if (IS_WIN) {
-    const regExe = findWindowsDesktopExeFromRegistry(edition);
-    if (regExe) return regExe;
+  const cacheKey = edition === "ai" ? "ai" : "cn";
+  const now = Date.now();
+  const cached = desktopExeCache.get(cacheKey);
+  if (cached) {
+    if (cached.path && fs.existsSync(cached.path)) {
+      return cached.path;
+    }
+    if (!cached.path && now - cached.at < DESKTOP_EXE_CACHE_MISS_MS) {
+      return null;
+    }
+  }
 
+  let found = null;
+  if (IS_WIN) {
     const home = os.homedir();
     const localAppData = env.LOCALAPPDATA || path.join(home, "AppData", "Local");
     const programFiles = env.ProgramFiles || "C:\\Program Files";
@@ -104,11 +155,15 @@ export function resolveDesktopWorkBuddyExe(edition = "cn", env = process.env) {
       path.join(programFiles, "WorkBuddyAI", "WorkBuddyAI.exe"),
       path.join(programFiles, "WorkBuddy AI", "WorkBuddyAI.exe")
     ];
-    const ordered = edition === "ai" ? [...aiCandidates, ...cnCandidates] : [...cnCandidates, ...aiCandidates];
-    return firstExisting(ordered);
-  }
-
-  if (IS_MAC) {
+    const ordered = cacheKey === "ai" ? [...aiCandidates, ...cnCandidates] : [...cnCandidates, ...aiCandidates];
+    found = firstExisting(ordered);
+    if (!found) {
+      // Cache negative result briefly and trigger deduplicated async registry scan in background
+      desktopExeCache.set(cacheKey, { path: null, at: now });
+      scheduleRegistryExeRefresh(cacheKey);
+      return null;
+    }
+  } else if (IS_MAC) {
     const home = os.homedir();
     const cnCandidates = [
       "/Applications/WorkBuddy.app/Contents/MacOS/WorkBuddy",
@@ -118,11 +173,12 @@ export function resolveDesktopWorkBuddyExe(edition = "cn", env = process.env) {
       "/Applications/WorkBuddy AI.app/Contents/MacOS/WorkBuddy AI",
       path.join(home, "Applications", "WorkBuddy AI.app", "Contents", "MacOS", "WorkBuddy AI")
     ];
-    const ordered = edition === "ai" ? [...aiCandidates, ...cnCandidates] : [...cnCandidates, ...aiCandidates];
-    return firstExisting(ordered);
+    const ordered = cacheKey === "ai" ? [...aiCandidates, ...cnCandidates] : [...cnCandidates, ...aiCandidates];
+    found = firstExisting(ordered);
   }
 
-  return null;
+  desktopExeCache.set(cacheKey, { path: found || null, at: now });
+  return found || null;
 }
 
 /**
@@ -131,7 +187,24 @@ export function resolveDesktopWorkBuddyExe(edition = "cn", env = process.env) {
  * (shell: false), avoiding cmd.exe quote-splitting and 8191-char command limits.
  */
 function resolveStandaloneCodeBuddy(env = process.env) {
+  const now = Date.now();
+  if (standaloneCliCache.value !== undefined && now - standaloneCliCache.at < STANDALONE_CLI_CACHE_MS) {
+    return standaloneCliCache.value;
+  }
+  const cacheAndReturn = (val) => {
+    standaloneCliCache = { value: val, at: Date.now() };
+    return val;
+  };
   if (IS_WIN) {
+    const appData = env.APPDATA || path.join(os.homedir(), "AppData", "Roaming");
+    const npmEntry = path.join(appData, "npm", "node_modules", "@tencent-ai", "codebuddy-code", "bin", "codebuddy");
+    if (fs.existsSync(npmEntry)) {
+      return cacheAndReturn({
+        backend: "standalone-codebuddy",
+        cliPath: npmEntry,
+        invocation: { exe: process.execPath, prefixArgs: [npmEntry], shell: false }
+      });
+    }
     try {
       const whereOut = execFileSync("where.exe", ["codebuddy"], {
         encoding: "utf8",
@@ -151,37 +224,27 @@ function resolveStandaloneCodeBuddy(env = process.env) {
           if (m) {
             const entry = path.resolve(cmdDir, m[1]);
             if (fs.existsSync(entry)) {
-              return {
+              return cacheAndReturn({
                 backend: "standalone-codebuddy",
                 cliPath: entry,
                 invocation: { exe: process.execPath, prefixArgs: [entry], shell: false }
-              };
+              });
             }
           }
-          return {
+          return cacheAndReturn({
             backend: "standalone-codebuddy",
             cliPath: cmdFile,
             invocation: { exe: cmdFile, prefixArgs: [], shell: true }
-          };
+          });
         }
-        return {
+        return cacheAndReturn({
           backend: "standalone-codebuddy",
           cliPath: cmdFile,
           invocation: { exe: cmdFile, prefixArgs: [], shell: false }
-        };
+        });
       }
     } catch {}
-
-    const appData = env.APPDATA || path.join(os.homedir(), "AppData", "Roaming");
-    const npmEntry = path.join(appData, "npm", "node_modules", "@tencent-ai", "codebuddy-code", "bin", "codebuddy");
-    if (fs.existsSync(npmEntry)) {
-      return {
-        backend: "standalone-codebuddy",
-        cliPath: npmEntry,
-        invocation: { exe: process.execPath, prefixArgs: [npmEntry], shell: false }
-      };
-    }
-    return null;
+    return cacheAndReturn(null);
   }
 
   try {
@@ -190,14 +253,14 @@ function resolveStandaloneCodeBuddy(env = process.env) {
       timeout: 5000
     }).trim();
     if (found && fs.existsSync(found)) {
-      return {
+      return cacheAndReturn({
         backend: "standalone-codebuddy",
         cliPath: found,
         invocation: { exe: found, prefixArgs: [], shell: false }
-      };
+      });
     }
   } catch {}
-  return null;
+  return cacheAndReturn(null);
 }
 
 /**
@@ -288,6 +351,16 @@ export function resolveWorkBuddyInstall(env = process.env) {
     maxRework: clampInt(env.WORKBUDDY_MAX_REWORK, 2, 0, 5),
     maxTurns: clampInt(env.WORKBUDDY_MAX_TURNS, 20, 1, 60)
   };
+
+  if (backendPref === "child") {
+    return {
+      ...common,
+      backend: "desktop-childsession",
+      cliPath: null,
+      productConfigPath: null,
+      invocation: null
+    };
+  }
 
   if (backendPref === "fast") {
     return {

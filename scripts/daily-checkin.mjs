@@ -12,6 +12,13 @@ import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
 import { resolveDesktopWorkBuddyExe } from "../src/config.mjs";
 import { loadConsoleConfig } from "../src/console-config.mjs";
+import {
+  acquireIgnitionLock,
+  callBgDesk,
+  probeChildSessionStatus,
+  ensureWorkBuddyInChildSession,
+  runOfflineOcrOnImage
+} from "../src/child-session-sender.mjs";
 
 const DATA_DIR = path.join(os.homedir(), ".workbuddy-dispatcher");
 const LOG_FILE = path.join(DATA_DIR, "checkin.log");
@@ -275,6 +282,8 @@ public class CheckinOcrWin {
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
+  [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint flags);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
   [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT lpPoint);
   [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
@@ -306,10 +315,14 @@ $w = $rect.Right - $rect.Left
 $h = $rect.Bottom - $rect.Top
 if ($w -lt 400 -or $h -lt 400) { '{"status":"WINDOW_TOO_SMALL"}'; exit 0 }
 
+[Windows.Globalization.Language, Windows.Globalization, ContentType=WindowsRuntime] | Out-Null
 [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime] | Out-Null
 [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics, ContentType=WindowsRuntime] | Out-Null
 [Windows.Media.Ocr.OcrEngine, Windows.Media.Ocr, ContentType=WindowsRuntime] | Out-Null
-$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+$engine = $null
+try { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage((New-Object Windows.Globalization.Language('zh-Hans-CN'))) } catch {}
+if (-not $engine) { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() }
+if (-not $engine) { '{"status":"NO_OCR_ENGINE"}'; exit 0 }
 
 function Scan-Card {
   $bmp = New-Object System.Drawing.Bitmap($w, $h)
@@ -342,12 +355,19 @@ function Scan-Card {
 $scan = Scan-Card
 $fullTxt = ($scan.ocr.Text -replace '\\s+', '')
 $safeTxt = ($fullTxt.Substring(0, [Math]::Min(60, $fullTxt.Length))) -replace '["\\\\]', ''
-if ($fullTxt -match '邀好友|去邀约|年末信|年度回顾|成长计划') {
+if ($fullTxt -match '邀好友|去邀约|年末信|年度回顾|成长计划|限时双重礼|立即参与|立即前往') {
   '{"status":"PROMO_CARD_VISIBLE","text":"' + $safeTxt + '"}'
   exit 0
 }
-if (($fullTxt -match '加油站|签到|100积分|每日') -and ($fullTxt -match '立即领取|立即取|去领取|领取')) {
-  $btnLine = $scan.ocr.Lines | Where-Object { ($_.Text -replace '\\s+','') -match '立即领取|立即取|去领取|领取' } | Select-Object -Last 1
+if ($fullTxt -match '已领取|已领|已签到|明日再来') {
+  '{"status":"ALREADY_CLAIMED","text":"' + $safeTxt + '"}'
+  exit 0
+}
+if (($fullTxt -match '加油站|签到|100积分|每日可领') -and ($fullTxt -match '立即领取|立即取|去领取|领取')) {
+  $btnLine = $scan.ocr.Lines | Where-Object {
+    $t = ($_.Text -replace '\\s+','')
+    ($t -match '立即领取|立即取|去领取|^领取$') -and ($t -notmatch '已领')
+  } | Select-Object -Last 1
   if ($btnLine) {
     $minX = 999999; $minY = 999999; $maxX = 0; $maxY = 0
     foreach ($wd in $btnLine.Words) {
@@ -372,7 +392,18 @@ if (($fullTxt -match '加油站|签到|100积分|每日') -and ($fullTxt -match 
       if (-not $hadLayered) { [CheckinOcrWin]::SetWindowLong($hWb, -20, ($origEx -bor 0x80000)) | Out-Null }
       [CheckinOcrWin]::SetLayeredWindowAttributes($hWb, 0, 0, 2) | Out-Null
       [CheckinOcrWin]::SetForegroundWindow($hWb) | Out-Null
-      Start-Sleep -Milliseconds 60
+      Start-Sleep -Milliseconds 70
+    }
+    $hp = New-Object CheckinOcrWin+POINT; $hp.X = $cx; $hp.Y = $cy
+    $hitRoot = [CheckinOcrWin]::GetAncestor([CheckinOcrWin]::WindowFromPoint($hp), 2)
+    if ([CheckinOcrWin]::GetForegroundWindow() -ne $hWb -or ($hitRoot -ne [IntPtr]::Zero -and $hitRoot -ne $hWb)) {
+      if ($hPrev -ne $hWb) {
+        if ($hPrev -ne [IntPtr]::Zero) { [CheckinOcrWin]::SetForegroundWindow($hPrev) | Out-Null }
+        [CheckinOcrWin]::SetLayeredWindowAttributes($hWb, 0, 255, 2) | Out-Null
+        if (-not $hadLayered) { [CheckinOcrWin]::SetWindowLong($hWb, -20, $origEx) | Out-Null }
+      }
+      '{"status":"ABORT_NOT_TOPMOST","text":"' + $safeTxt + '"}'
+      exit 0
     }
     [CheckinOcrWin]::SetCursorPos($cx, $cy) | Out-Null
     [CheckinOcrWin]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
@@ -411,12 +442,265 @@ if (($fullTxt -match '加油站|签到|100积分|每日') -and ($fullTxt -match 
   }
 }
 
+/**
+ * Crop bottom-left carousel card AND dynamically detect carousel dot centers by pixel scan
+ * (DPI-agnostic: finds the row in the lower 70px containing 3-6 compact indicator dots).
+ */
+function cropBottomLeftAndDetectDots(srcPng, dstPng, rect) {
+  const [wLeft, , wRight, wBottom] = rect;
+  const wWidth = Math.max(400, wRight - wLeft);
+  const wHeight = Math.max(300, wBottom - rect[1]);
+  const cropX = Math.max(0, Math.round(wLeft));
+  const cropW = Math.min(290, Math.round(wWidth * 0.28));
+  const cropH = Math.min(185, Math.round(wHeight * 0.24));
+  const cropY = Math.max(0, Math.round(wBottom - cropH - 34));
+
+  const ps = `
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Drawing
+$bmp = [System.Drawing.Bitmap]::FromFile('${srcPng.replaceAll("'", "''")}')
+try {
+  $rx = [Math]::Max(0, [Math]::Min($bmp.Width - 2, ${cropX}))
+  $ry = [Math]::Max(0, [Math]::Min($bmp.Height - 2, ${cropY}))
+  $rw = [Math]::Max(1, [Math]::Min(${cropW}, $bmp.Width - $rx))
+  $rh = [Math]::Max(1, [Math]::Min(${cropH}, $bmp.Height - $ry))
+  $crop = $bmp.Clone((New-Object System.Drawing.Rectangle($rx, $ry, $rw, $rh)), $bmp.PixelFormat)
+  try {
+    $crop.Save('${dstPng.replaceAll("'", "''")}', [System.Drawing.Imaging.ImageFormat]::Png)
+    # Scan bottom 65px (left half of card) for carousel dot row (anchored by green active pill + grey dots)
+    $scanXMax = [Math]::Min($rw - 4, [int]($rw * 0.52))
+    $scanYStart = [Math]::Max(0, $rh - 65)
+    $bestDots = @()
+    $bestY = -1
+    for ($y = $rh - 4; $y -ge $scanYStart; $y--) {
+      $runs = @()
+      $hasGreen = $false
+      $inRun = $false
+      $runStart = 0
+      for ($x = 6; $x -lt $scanXMax; $x++) {
+        $p = $crop.GetPixel($x, $y)
+        $lum = (0.299 * $p.R + 0.587 * $p.G + 0.114 * $p.B)
+        $isGreen = (($p.G - $p.R) -gt 40 -and $p.G -gt 140)
+        if ($isGreen) { $hasGreen = $true }
+        $isDotPx = $isGreen -or ($lum -lt 239 -and $lum -gt 35)
+        if ($isDotPx -and -not $inRun) { $inRun = $true; $runStart = $x }
+        elseif (-not $isDotPx -and $inRun) {
+          $inRun = $false
+          $len = $x - $runStart
+          if ($len -ge 2 -and $len -le 22) {
+            $runs += [int]($runStart + $len / 2)
+          }
+        }
+      }
+      if ($hasGreen -and $runs.Count -ge 3 -and $runs.Count -le 6) {
+        $okGap = $true
+        for ($k = 1; $k -lt $runs.Count; $k++) {
+          $gap = $runs[$k] - $runs[$k - 1]
+          if ($gap -lt 4 -or $gap -gt 30) { $okGap = $false; break }
+        }
+        if ($okGap) {
+          $bestDots = $runs
+          $bestY = $y
+          break
+        }
+      }
+    }
+    $absDots = @()
+    foreach ($dx in $bestDots) { $absDots += @{ x = ($rx + $dx); y = ($ry + $bestY) } }
+    @{ cropX = $rx; cropY = $ry; cropW = $rw; cropH = $rh; dots = $absDots } | ConvertTo-Json -Compress -Depth 3
+  } finally { $crop.Dispose() }
+} finally { $bmp.Dispose() }
+`;
+  const enc = Buffer.from(ps, "utf16le").toString("base64");
+  const out = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", enc], {
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 8000
+  }).trim();
+  const last = out.split(/\r?\n/).filter(Boolean).pop() || "{}";
+  return JSON.parse(last);
+}
+
+/**
+ * Channel 0 (Zero-Disruption Child Session):
+ * - Acquires shared ignition lock so scheduled check-in never collides with active dispatch
+ * - Dynamically detects carousel dot positions (DPI-agnostic, never blind-clicks)
+ * - Resets carousel slide before clicking claim button, then performs post-click OCR verification
+ */
+async function tryChildSessionCheckin() {
+  const st = await probeChildSessionStatus(true);
+  if (!st.installed || !st.childSessionsEnabled || !st.bgdeskPath) {
+    return { available: false };
+  }
+  if (!st.ready) {
+    try {
+      execFileSync(st.bgdeskPath, ["up"], { encoding: "utf8", windowsHide: true, timeout: 25_000 });
+    } catch {
+      return { available: false };
+    }
+  }
+
+  const lock = await acquireIgnitionLock({ waitMs: 60_000 });
+  const tmpFull = path.join(os.tmpdir(), `wb_cs_chk_full_${process.pid}.png`);
+  const tmpCrop = path.join(os.tmpdir(), `wb_cs_chk_crop_${process.pid}.png`);
+  const seenSlides = [];
+
+  try {
+    const { window: win } = await ensureWorkBuddyInChildSession({
+      bgdeskPath: st.bgdeskPath,
+      edition: "cn",
+      parentSession: st.parentSession
+    });
+    if (!Array.isArray(win?.rect) || win.rect.length !== 4) {
+      return { available: true, status: "NO_WINDOW_RECT" };
+    }
+    const rect = win.rect;
+    const norm = (s) => String(s || "").replace(/\s+/g, "");
+
+    let detectedDots = [];
+    const inspectCurrentSlide = async () => {
+      const shot = await callBgDesk(st.bgdeskPath, "screenshot", {}, 8000);
+      if (!shot?.ok || !shot.png) return null;
+      fs.writeFileSync(tmpFull, Buffer.from(shot.png, "base64"));
+      const meta = cropBottomLeftAndDetectDots(tmpFull, tmpCrop, rect);
+      if (Array.isArray(meta.dots) && meta.dots.length >= 3 && detectedDots.length === 0) {
+        detectedDots = meta.dots;
+      }
+      const ocr = await runOfflineOcrOnImage(tmpCrop);
+      return { meta, ocr, compact: norm(ocr?.text) };
+    };
+
+    // Pass 0: current slide; Passes 1..N: detected dots only (never blind-click if dots not detected)
+    const maxSteps = 6;
+    for (let step = 0; step < maxSteps; step++) {
+      if (step > 0) {
+        if (step - 1 >= detectedDots.length) break;
+        const dot = detectedDots[step - 1];
+        await callBgDesk(st.bgdeskPath, "click", {
+          x: dot.x,
+          y: dot.y,
+          button: "left",
+          count: 1,
+          input: "real"
+        });
+        await sleep(360);
+      }
+
+      const snap = await inspectCurrentSlide();
+      if (!snap || !snap.ocr?.ok) {
+        if (snap?.ocr?.error === "NO_OCR_ENGINE") {
+          return { available: true, status: "NO_OCR_ENGINE" };
+        }
+        continue;
+      }
+      const { meta, ocr, compact } = snap;
+      seenSlides.push(compact.slice(0, 48));
+
+      const isPromo = /邀好友|去邀约|年末信|写封年末|年度回顾|成长计划|限时双重礼|立即参与|立即前往/.test(compact);
+      const isCheckin = /加油站|100积分|每日可领|签到/.test(compact) && !isPromo;
+      if (isCheckin) {
+        if (/已领取|已领|已签到|明日再来/.test(compact)) {
+          return { available: true, status: "ALREADY_CLAIMED", step, dots: detectedDots.length, seenSlides };
+        }
+        const lines = Array.isArray(ocr.lines) ? ocr.lines : [];
+        const btnLines = lines.filter((l) => {
+          const t = norm(l.text);
+          return /立即领取|立即取|去领取|^领取$/.test(t) && !/已领/.test(t);
+        });
+        const targetLine = btnLines[btnLines.length - 1];
+        if (targetLine && targetLine.w > 0 && targetLine.h > 0) {
+          const clickX = Math.round(meta.cropX + targetLine.x + targetLine.w / 2);
+          const clickY = Math.round(meta.cropY + targetLine.y + targetLine.h / 2);
+          if (DRY_RUN) {
+            return {
+              available: true,
+              status: "DRY_RUN_CHILD_OCR_FOUND",
+              step,
+              dots: detectedDots,
+              click: [clickX, clickY],
+              text: compact.slice(0, 60),
+              seenSlides
+            };
+          }
+          // Re-anchor slide timer right before clicking so carousel cannot auto-rotate onto an ad mid-click
+          if (step > 0 && detectedDots[step - 1]) {
+            const dot = detectedDots[step - 1];
+            await callBgDesk(st.bgdeskPath, "click", {
+              x: dot.x,
+              y: dot.y,
+              button: "left",
+              count: 1,
+              input: "real"
+            });
+            await sleep(150);
+          }
+          await callBgDesk(st.bgdeskPath, "click", {
+            x: clickX,
+            y: clickY,
+            button: "left",
+            count: 1,
+            input: "real"
+          });
+          await sleep(1400);
+
+          // Post-click OCR verification before marking today as claimed
+          const verify = await inspectCurrentSlide();
+          const vTxt = verify?.compact || "";
+          const verified = /已领取|领取成功|明日再来|已签到|\+?100/.test(vTxt) && !/立即领取/.test(vTxt);
+          return {
+            available: true,
+            status: verified ? "CLAIMED_VIA_CHILD_OCR" : "CLICKED_UNCONFIRMED",
+            step,
+            click: [clickX, clickY],
+            verifiedText: vTxt.slice(0, 60),
+            seenSlides
+          };
+        }
+      }
+    }
+    return { available: true, status: "ALREADY_CLAIMED_OR_ABSENT", dots: detectedDots.length, seenSlides };
+  } finally {
+    lock.release();
+    try { fs.unlinkSync(tmpFull); } catch {}
+    try { fs.unlinkSync(tmpCrop); } catch {}
+  }
+}
+
 async function main() {
   const today = todayStr();
   const state = readState();
 
   if (!FORCE && !DRY_RUN && state.lastSuccessDate === today) {
     log(`SKIP: 今日 (${today}) 已成功处理过每日签到（状态: ${state.lastStatus || "OK"}），跳过重复执行。`);
+    return;
+  }
+
+  // Channel 0: Zero-disruption Windows Child Session (pixel-detected carousel dots + post-click verify)
+  try {
+    const csRes = await tryChildSessionCheckin();
+    if (csRes?.available) {
+      log(`CHILD_SESSION_CHECKIN: ${JSON.stringify(csRes)}`);
+      if (!DRY_RUN && (csRes.status === "CLAIMED_VIA_CHILD_OCR" || csRes.status === "ALREADY_CLAIMED")) {
+        writeState({
+          lastSuccessDate: today,
+          lastStatus: csRes.status,
+          lastRunAt: localNowStr(),
+          updatedAt: localNowStr()
+        });
+      } else if (!DRY_RUN) {
+        writeState({ lastStatus: csRes.status || "CHILD_SKIP", lastRunAt: localNowStr() });
+      }
+      return;
+    }
+  } catch (csErr) {
+    log(`CHILD_SESSION_FALLBACK: ${csErr?.message || csErr}`);
+  }
+
+  // In child-session mode, never unexpectedly steal host desktop focus with fallback mouse clicks
+  if (consoleCfg.backend === "child" && !FORCE) {
+    log("ABORT: 当前为子会话零感模式但子会话不可用，为避免打断主桌面已安全跳过（可稍后由定时重试自动补跑）。");
+    if (!DRY_RUN) writeState({ lastStatus: "CHILD_OFFLINE_SKIP", lastRunAt: localNowStr() });
     return;
   }
 

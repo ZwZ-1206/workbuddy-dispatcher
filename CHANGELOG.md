@@ -1,6 +1,37 @@
 # Changelog
 
-记录 `workbuddy-dispatcher` 从最初原型一路打磨到 v1.5.0 完全体、再被 `WorkBuddy 5.14.2` 精准背刺后被迫重构出 v1.6.0 的完整演进史
+记录 `workbuddy-dispatcher` 从最初原型一路打磨到 v1.5.0 完全体、被 `WorkBuddy 5.14.2` 背刺后被迫写出 v1.6.0、最终靠 Windows 离屏子会话在 v2.0.0 绝地反杀超越 v1.5.0 的完整演进史
+
+---
+
+## [2.0.0] - 2026-12-31（Zero-Disruption Child Session Edition · 绝地反杀版）
+
+> 背景：在真机实测证伪 UIA 无障碍树与 `PostMessageW` 后台盲发后，转向微软官方 Windows Child Sessions (`WTSEnableChildSessions`) + 开源 [BgDesk](https://github.com/enwong93-sketch/background-computer-use)（MIT），在 100% 合规不改官方安装包的前提下，从隐身性、响应延迟到安全隔离全面超越曾经的 v1.5.0 巅峰
+
+### 新增与架构升级
+- **零感子会话引擎（`src/child-session-sender.mjs`，默认后端 `desktop-childsession`）**：
+  - 将 WorkBuddy `5.14.2+` 运行在独立的离屏 Windows 子会话中，主桌面实现 **0 焦点丢失、0 鼠标抢夺、0 剪贴板冲突、0 白闪、0 任务栏占位**
+  - **全链路纯异步 + `7,829ms → 6ms` 零阻塞优化**：消灭所有热路径同步 `PowerShell` 阻塞（含 `child-session`、`fast-sender`、`checkin-scheduler`、`config` 注册表扫描），主桌面单实例冲突检测改用原生 `tasklist.exe`（约 **40ms**，失败闭环拦截绝不静默降级抢焦点）
+  - **全仓库统一跨进程心跳锁**：`child` / `fast` / `cdp` / `daily-checkin` 四条链路统一复用带 5s 心跳、Token 归属校验、PID 存活检测与原子 `rename` 抢占的 `ignition.lock`；发信增加 `committed` 提交点防双扣费、>24KB 超长提示词自动 14K 分片粘贴绕过 Windows 命令行上限、`bgdesk up` 后自动轮询等待 `ready`
+  - 经真机验证，子会话内的 WorkBuddy 可通过全局 Windows Named Pipe (`wb-browser-*`) 直接跨 Session 遥控主桌面已登录 Chrome 扩展
+  - 通过子会话离线 OCR（显式优先加载 `zh-Hans-CN` 语言包，按最底行合理性校验）复活精确积分消耗统计（解析 `共消耗 ◇X 积分`）与当前模型识别
+  - **Win11 家庭版自动兜底降级**：检测到本机未安装 BgDesk 或不支持 Child Sessions 时，自动降级至 `desktop-fast` 隐形快传保底可用（坦诚提示体验不如专业版子会话彻底无感）
+- **控制台「超低延迟离屏监工」玻璃视窗（`src/console-app.mjs` + `scripts/build-console.mjs`）**：
+  - **BgDesk 原生 WebSocket 脏帧推送流**：摒弃每帧截图缩放，后端直接用 Node 24 原生 `WebSocket` 订阅 BgDesk `/ws` 二进制脏帧 JPEG 流（令牌与 Cookie 严格不出后端内存），静止画面 **0 帧传输 / 0% CPU**，闲置 20 秒自动休眠
+  - **交互延迟 `~1,350ms → ~330ms`**：引入跨重启单调递增 `sinceRev` 版本号零拷贝跳过（`0ms` / 140 字节）+ 点击回执捎带最新帧（Round-Trip Collapse）+ 280ms 活跃 / 800ms 空闲自适应刷新
+  - `<canvas>` + `createImageBitmap` + `bitmap.close()` 零内存膨胀绘制（解码后二次校验 `rev` 防乱序覆盖）、`keepStage` 重绘保活零黑闪、点击水波反馈、滚轮点击激活透传、外置细工具条不挡 WorkBuddy 输入框
+- **纵深安全加固（`src/index.mjs` + `src/dashboard.mjs`）**：
+  - **宿主能力级工具隔离**：握手阶段探测 `io.modelcontextprotocol/ui` / `com.google.antigravity/ui` 能力，对 Claude Code / Codex / Cursor / WorkBuddy 自驱等非 MCP App 宿主自动禁用全部 9 个 `console_*` 内部工具，堵死自驱模型绕过防套娃护栏或越权控屏路径
+  - **本地看板强鉴权与抗崩兜底**：`127.0.0.1` 严格校验本端口 `Host` / `Origin` / `Sec-Fetch-Site`，每进程生成 128-bit 随机 `X-WB-Key`（仅经 URL `#k=...` 片段透传前端，API 绝不回显）；修复 `GET // HTTP/1.1` 畸形 URL 触发 `unhandledRejection` 打崩 MCP 进程漏洞，补充 `stdin` EOF 自动退出清理防孤儿进程
+- **每日 100 积分升级「子会话像素圆点扫描 + 领取后二次核验」（`scripts/daily-checkin.mjs` + `src/checkin-scheduler.mjs`）**：
+  - 共享 `ignition.lock` 防与派单撞车；像素级自动识别左下角轮播圆点行（DPI 无关）、重锚定防轮播换页误点、领取后二次 OCR 核验才记录成功，并配置每 30 分钟重试持续 3 小时；主桌面兜底增加 `WindowFromPoint` 顶层校验防误点编辑器
+
+### 修复
+- 修复控制台每日签到时间框（`<input type="time">`）敲完第一位数字即触发全量重绘丢焦点的问题，改为防抖 + 失焦/回车提交并在聚焦期间冻结 DOM 重建
+- 修复切换至其他模式再切回「零感子会话」时因热路径阻塞和状态竞态导致偶发加载失败跳回保底卡片的问题
+- 修复 WS 握手阶段代际抬高导致 Promise 挂死、重启 MCP 后版本号归零导致前端永久卡「断连」、以及快速连点画布触发误拒的问题
+- 修复 `src/dispatcher.mjs` 在非 CDP 桌面引擎下返回字段仍硬编码 `backend: "desktop-cdp"` 的问题
+- 修复 Windows PowerShell 5.1 传 `-Command` 中文正则乱码（统一改用 UTF-16LE `-EncodedCommand` + UTF-8 输出）及冷启动输入框聚焦时机
 
 ---
 

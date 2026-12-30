@@ -3,6 +3,11 @@ import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
 import { sendPromptViaCdp, inspectWorkBuddyViaCdp } from "./cdp-sender.mjs";
 import { sendPromptViaFast } from "./fast-sender.mjs";
+import {
+  sendPromptViaChildSession,
+  probeChildSessionStatus,
+  inspectChildSessionViaOcr
+} from "./child-session-sender.mjs";
 
 const IS_WIN = process.platform === "win32";
 const MAX_BUFFER_BYTES = 16 * 1024 * 1024;
@@ -327,16 +332,27 @@ function runSingleCliAttempt({
  * - Auth / fatal CLI error -> ERROR_HANDOFF
  * - Exhausted reworks -> CIRCUIT_OPEN (automatic circuit breaker for caller takeover)
  */
-async function readLatestCreditsUsed(port, fallbackZero = false) {
-  try {
-    const live = await inspectWorkBuddyViaCdp({ port, maxChars: 900, timeoutMs: 1800 });
-    const txt = String(live?.latestText || "");
-    const m = txt.match(/已消耗\s*([\d.]+)/);
-    if (m) {
-      const n = Number(m[1]);
-      if (Number.isFinite(n)) return n;
-    }
-  } catch {}
+async function readLatestCreditsUsed({ backend, port, edition = "cn", fallbackZero = false }) {
+  if (backend === "desktop-childsession") {
+    try {
+      const ocr = await inspectChildSessionViaOcr({ edition });
+      if (typeof ocr?.creditsUsed === "number" && Number.isFinite(ocr.creditsUsed)) {
+        return ocr.creditsUsed;
+      }
+    } catch {}
+    return fallbackZero ? 0 : null;
+  }
+  if (backend === "desktop-cdp") {
+    try {
+      const live = await inspectWorkBuddyViaCdp({ port, maxChars: 900, timeoutMs: 1800 });
+      const txt = String(live?.latestText || "");
+      const m = txt.match(/(?:共消耗|已消耗)[^\d]{0,4}([\d.]+)/);
+      if (m) {
+        const n = Number(m[1]);
+        if (Number.isFinite(n)) return n;
+      }
+    } catch {}
+  }
   return fallbackZero ? 0 : null;
 }
 
@@ -363,14 +379,43 @@ export async function executeDispatchLoop({
   const dispatchId = `wb_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const loopStartedAt = Date.now();
 
+  const isChildPref = install.backend === "desktop-childsession";
   const isCdp = install.backend === "desktop-cdp";
   const isFast = install.backend === "desktop-fast";
-  const isDesktop = isCdp || isFast;
+  // Graceful Home-edition / no-BgDesk auto-fallback: child -> fast
+  // Never fall back to focus-stealing desktop-fast on transient probe errors!
+  let effectiveBackend = install.backend;
+  let fallbackReason = null;
+  if (isChildPref) {
+    let cs = await probeChildSessionStatus(true);
+    if (cs.probeError) {
+      await sleep(800);
+      cs = await probeChildSessionStatus(true);
+    }
+    if (cs.probeError) {
+      return {
+        status: "ERROR_HANDOFF",
+        handoffRequired: true,
+        backend: "desktop-childsession",
+        error: "BgDesk status probe timed out/failed transiently. Refusing to steal host desktop focus via fast-sender; please verify BgDesk status and retry."
+      };
+    }
+    if (!cs.installed || !cs.childSessionsEnabled) {
+      effectiveBackend = "desktop-fast";
+      fallbackReason = !cs.installed
+        ? "BgDesk not installed; fallback to desktop-fast"
+        : "Windows Child Sessions unavailable (e.g. Home edition); fallback to desktop-fast";
+    }
+  }
+  const isDesktop =
+    effectiveBackend === "desktop-childsession" ||
+    effectiveBackend === "desktop-cdp" ||
+    effectiveBackend === "desktop-fast";
   if (!isDesktop && (!install.cliPath || !install.invocation)) {
     return {
       status: "ERROR_HANDOFF",
       handoffRequired: true,
-      error: "No CodeBuddy/WorkBuddy CLI found. Switch to WORKBUDDY_BACKEND=fast or cdp, install `@tencent-ai/codebuddy-code` globally, or set WORKBUDDY_CLI_PATH."
+      error: "No CodeBuddy/WorkBuddy CLI found. Switch to WORKBUDDY_BACKEND=child, fast, or cdp, install `@tencent-ai/codebuddy-code` globally, or set WORKBUDDY_CLI_PATH."
     };
   }
 
@@ -445,31 +490,44 @@ export async function executeDispatchLoop({
     if (isDesktop) {
       let sendRes;
       try {
-        sendRes = isFast
-          ? await sendPromptViaFast({
-              prompt,
-              newChat: !isRework,
-              exePath: install.desktopExePath,
-              edition: install.edition,
-              autoConfirmCredits: install.autoConfirmCredits
-            })
-          : await sendPromptViaCdp({
-              prompt,
-              newChat: !isRework,
-              port: install.cdpPort,
-              exePath: install.desktopExePath,
-              autoConfirmCredits: install.autoConfirmCredits
-            });
+        if (effectiveBackend === "desktop-childsession") {
+          // Permanent unsupported fallback (no BgDesk / Home edition) was already decided before the loop.
+          // Never silently degrade to focus-stealing desktop-fast on runtime child-session errors.
+          sendRes = await sendPromptViaChildSession({
+            prompt,
+            newChat: !isRework,
+            exePath: install.desktopExePath,
+            edition: install.edition,
+            autoConfirmCredits: install.autoConfirmCredits
+          });
+        } else if (effectiveBackend === "desktop-fast") {
+          sendRes = await sendPromptViaFast({
+            prompt,
+            newChat: !isRework,
+            exePath: install.desktopExePath,
+            edition: install.edition,
+            autoConfirmCredits: install.autoConfirmCredits
+          });
+        } else {
+          sendRes = await sendPromptViaCdp({
+            prompt,
+            newChat: !isRework,
+            port: install.cdpPort,
+            exePath: install.desktopExePath,
+            autoConfirmCredits: install.autoConfirmCredits
+          });
+        }
       } catch (err) {
         const out = {
           status: "ERROR_HANDOFF",
           handoffRequired: true,
-          backend: install.backend,
+          backend: effectiveBackend,
+          fallbackReason,
           model: selectedModel,
           tier,
           attempt: attempt + 1,
           elapsedMs: Date.now() - loopStartedAt,
-          error: `${isFast ? "Fast-sender" : "CDP"} dispatch failed: ${err.message}`
+          error: `${effectiveBackend} dispatch failed: ${err.message}`
         };
         emit({
           type: "finished",
@@ -506,10 +564,12 @@ export async function executeDispatchLoop({
           strictSections
         }).then(async (waitedAsync) => {
           inFlightCount = Math.max(0, inFlightCount - 1);
-          const creditsUsed = await readLatestCreditsUsed(
-            install.cdpPort,
-            tier === "free" && !sendRes.creditConfirmed
-          );
+          const creditsUsed = await readLatestCreditsUsed({
+            backend: effectiveBackend,
+            port: install.cdpPort,
+            edition: install.edition,
+            fallbackZero: tier === "free" && !sendRes.creditConfirmed
+          });
           emit({
             type: "finished",
             id: dispatchId,
@@ -537,7 +597,8 @@ export async function executeDispatchLoop({
         return {
           status: "DISPATCHED_ASYNC",
           handoffRequired: false,
-          backend: "desktop-cdp",
+          backend: effectiveBackend,
+          fallbackReason,
           dispatchId,
           launchedDesktop: Boolean(sendRes.launched),
           ignitionWaitedMs: sendRes.ignitionWaitedMs ?? 0,
@@ -547,7 +608,7 @@ export async function executeDispatchLoop({
           tier,
           reportPath: scoped.resolvedReport,
           elapsedMs: Date.now() - loopStartedAt,
-          message: "Task silently ignited in Desktop WorkBuddy (staggered parallel safe). Call workbuddy_bridge_status to monitor activeTasks & disk arrival without stealing focus."
+          message: `Task silently ignited in Desktop WorkBuddy (${effectiveBackend}). Call workbuddy_bridge_status to monitor activeTasks & disk arrival without stealing focus.`
         };
       }
 
@@ -560,14 +621,17 @@ export async function executeDispatchLoop({
 
       if (waited.check.ok) {
         const totalElapsedMs = Date.now() - loopStartedAt;
-        const creditsUsed = await readLatestCreditsUsed(
-          install.cdpPort,
-          tier === "free" && !sendRes.creditConfirmed
-        );
+        const creditsUsed = await readLatestCreditsUsed({
+          backend: effectiveBackend,
+          port: install.cdpPort,
+          edition: install.edition,
+          fallbackZero: tier === "free" && !sendRes.creditConfirmed
+        });
         const out = {
           status: "OK",
           handoffRequired: false,
-          backend: "desktop-cdp",
+          backend: effectiveBackend,
+          fallbackReason,
           launchedDesktop: Boolean(sendRes.launched),
           model: selectedModel,
           tier,
@@ -608,7 +672,7 @@ export async function executeDispatchLoop({
         exitCode: waited.timedOut ? 124 : 1,
         elapsedMs: Date.now() - startedAtMs,
         issues: waited.check.issues,
-        cliPreview: waited.timedOut ? `CDP report wait timed out after ${Math.round(timeoutMs / 1000)}s` : ""
+        cliPreview: waited.timedOut ? `${effectiveBackend} report wait timed out after ${Math.round(timeoutMs / 1000)}s` : ""
       });
 
       if (attempt >= maxRework) {
@@ -616,7 +680,8 @@ export async function executeDispatchLoop({
         const out = {
           status: waited.timedOut ? "TIMEOUT_HANDOFF" : "CIRCUIT_OPEN",
           handoffRequired: true,
-          backend: "desktop-cdp",
+          backend: effectiveBackend,
+          fallbackReason,
           model: selectedModel,
           tier,
           attempts: attempt + 1,
@@ -626,7 +691,7 @@ export async function executeDispatchLoop({
           partialReport: waited.check.content ? waited.check.content.slice(0, 2000) : null,
           elapsedMs: totalElapsedMs,
           history,
-          error: `Desktop CDP dispatch did not produce a valid report after ${attempt + 1} attempt(s). Antigravity should take over directly.`
+          error: `Desktop dispatch (${effectiveBackend}) did not produce a valid report after ${attempt + 1} attempt(s). Caller should take over directly.`
         };
         emit({
           type: "finished",

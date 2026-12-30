@@ -9,8 +9,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
 
+const execFileP = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CHECKIN_SCRIPT_PATH = path.resolve(__dirname, "..", "scripts", "daily-checkin.mjs");
 const DATA_DIR = path.join(os.homedir(), ".workbuddy-dispatcher");
@@ -18,10 +20,11 @@ const STATE_FILE = path.join(DATA_DIR, "checkin-state.json");
 const VBS_FILE = path.join(DATA_DIR, "run-checkin-hidden.vbs");
 const TASK_NAME = "WorkBuddyDailyCheckin";
 const DEFAULT_TIME = "21:30";
-const CACHE_TTL_MS = 15_000;
+const CACHE_TTL_MS = 60_000;
 
 let cachedStatus = null;
 let cachedAt = 0;
+let checkinInFlight = null;
 
 function todayStr() {
   const d = new Date();
@@ -56,7 +59,7 @@ function writeHiddenVbsLauncher() {
   return VBS_FILE;
 }
 
-function queryWindowsTask() {
+async function queryWindowsTaskAsync() {
   if (process.platform !== "win32") {
     return { supported: false, exists: false, enabled: false, time: DEFAULT_TIME };
   }
@@ -92,11 +95,12 @@ $act = $t.Actions | Select-Object -First 1
 `;
 
   try {
-    const out = execFileSync(
+    const { stdout } = await execFileP(
       "powershell.exe",
       ["-NoProfile", "-NonInteractive", "-Command", psScript],
-      { encoding: "utf8", windowsHide: true, timeout: 6000 }
-    ).trim();
+      { encoding: "utf8", windowsHide: true, timeout: 8000 }
+    );
+    const out = String(stdout || "").trim();
     if (!out) return { supported: true, exists: false, enabled: false, time: DEFAULT_TIME };
     const parsed = JSON.parse(out);
     return {
@@ -120,15 +124,9 @@ $act = $t.Actions | Select-Object -First 1
   }
 }
 
-export function invalidateCheckinCache() {
-  cachedStatus = null;
-  cachedAt = 0;
-}
-
-export function getCheckinStatus(forceRefresh = false) {
+export async function getCheckinStatusAsync(forceRefresh = false) {
   const now = Date.now();
   if (!forceRefresh && cachedStatus && now - cachedAt < CACHE_TTL_MS) {
-    // Always re-read lightweight state.json so todayClaimed reflects immediate runs
     const st = readCheckinState();
     const today = todayStr();
     return {
@@ -139,40 +137,59 @@ export function getCheckinStatus(forceRefresh = false) {
       lastRunAt: st.lastRunAt || st.updatedAt || null
     };
   }
-
-  const task = queryWindowsTask();
-  const st = readCheckinState();
-  const today = todayStr();
-  const managedByPlugin = Boolean(
-    task.arguments && String(task.arguments).toLowerCase().includes("run-checkin-hidden.vbs")
-  );
-
-  cachedStatus = {
-    supported: task.supported,
-    taskName: TASK_NAME,
-    exists: task.exists,
-    enabled: task.enabled,
-    time: task.time || DEFAULT_TIME,
-    managedByPlugin,
-    todayClaimed: st.lastSuccessDate === today,
-    lastSuccessDate: st.lastSuccessDate || null,
-    lastStatus: st.lastStatus || null,
-    lastRunAt: st.lastRunAt || st.updatedAt || task.lastRunTime || null,
-    nextRunTime: task.nextRunTime || null,
-    scriptPath: CHECKIN_SCRIPT_PATH
-  };
-  cachedAt = now;
-  return cachedStatus;
+  if (!forceRefresh && checkinInFlight) {
+    return checkinInFlight;
+  }
+  const p = (async () => {
+    const task = await queryWindowsTaskAsync();
+    const st = readCheckinState();
+    const today = todayStr();
+    const managedByPlugin = Boolean(
+      task.arguments && String(task.arguments).toLowerCase().includes("run-checkin-hidden.vbs")
+    );
+    cachedStatus = {
+      supported: task.supported,
+      taskName: TASK_NAME,
+      exists: task.exists,
+      enabled: task.enabled,
+      time: task.time || DEFAULT_TIME,
+      managedByPlugin,
+      todayClaimed: st.lastSuccessDate === today,
+      lastSuccessDate: st.lastSuccessDate || null,
+      lastStatus: st.lastStatus || null,
+      lastRunAt: st.lastRunAt || st.updatedAt || task.lastRunTime || null,
+      nextRunTime: task.nextRunTime || null,
+      scriptPath: CHECKIN_SCRIPT_PATH
+    };
+    cachedAt = Date.now();
+    return cachedStatus;
+  })().finally(() => {
+    if (checkinInFlight === p) checkinInFlight = null;
+  });
+  checkinInFlight = p;
+  return p;
 }
 
-export function configureCheckin({ enabled, time } = {}) {
+export function invalidateCheckinCache() {
+  cachedStatus = null;
+  cachedAt = 0;
+}
+
+export async function configureCheckin({ enabled, time } = {}) {
   if (process.platform !== "win32") {
     throw new Error("系统级定时任务目前仅支持 Windows 任务计划程序");
   }
 
-  const current = getCheckinStatus(true);
-  const nextEnabled = typeof enabled === "boolean" ? enabled : current.enabled;
-  const nextTime = time !== undefined ? normalizeTime(time) : current.time;
+  let nextEnabled;
+  let nextTime;
+  if (typeof enabled === "boolean" && time !== undefined) {
+    nextEnabled = enabled;
+    nextTime = normalizeTime(time);
+  } else {
+    const current = await getCheckinStatusAsync(true);
+    nextEnabled = typeof enabled === "boolean" ? enabled : current.enabled;
+    nextTime = time !== undefined ? normalizeTime(time) : current.time;
+  }
 
   if (nextEnabled) {
     const vbsPath = writeHiddenVbsLauncher();
@@ -181,29 +198,33 @@ export function configureCheckin({ enabled, time } = {}) {
 $ErrorActionPreference = 'Stop'
 $action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument ('"' + '${escapedVbs}' + '"')
 $trigger = New-ScheduledTaskTrigger -Daily -At '${nextTime}'
+$trigger.Repetition = (New-ScheduledTaskTrigger -Once -At '${nextTime}' -RepetitionInterval (New-TimeSpan -Minutes 30) -RepetitionDuration (New-TimeSpan -Hours 3)).Repetition
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
 Register-ScheduledTask -TaskName '${TASK_NAME}' -Action $action -Trigger $trigger -Settings $settings -Description 'WorkBuddy Daily 100-Credit Auto Check-in (managed by workbuddy-dispatcher)' -Force | Out-Null
 Enable-ScheduledTask -TaskName '${TASK_NAME}' | Out-Null
 `;
-    execFileSync(
+    await execFileP(
       "powershell.exe",
       ["-NoProfile", "-NonInteractive", "-Command", psRegister],
-      { encoding: "utf8", windowsHide: true, timeout: 10_000 }
+      { encoding: "utf8", windowsHide: true, timeout: 12_000 }
     );
-  } else if (current.exists) {
+  } else {
     const psDisable = `
 $ErrorActionPreference = 'Stop'
-Disable-ScheduledTask -TaskName '${TASK_NAME}' | Out-Null
+$existing = Get-ScheduledTask -TaskName '${TASK_NAME}' -ErrorAction SilentlyContinue
+if ($existing) {
+  Disable-ScheduledTask -TaskName '${TASK_NAME}' | Out-Null
+}
 `;
-    execFileSync(
+    await execFileP(
       "powershell.exe",
       ["-NoProfile", "-NonInteractive", "-Command", psDisable],
-      { encoding: "utf8", windowsHide: true, timeout: 10_000 }
+      { encoding: "utf8", windowsHide: true, timeout: 12_000 }
     );
   }
 
   invalidateCheckinCache();
-  return getCheckinStatus(true);
+  return getCheckinStatusAsync(true);
 }
 
 export function runCheckinNow({ force = false } = {}) {
@@ -214,6 +235,7 @@ export function runCheckinNow({ force = false } = {}) {
     stdio: "ignore",
     windowsHide: true
   });
+  child.on("error", () => {});
   child.unref();
   return { ok: true, started: true, pid: child.pid || null };
 }

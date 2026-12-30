@@ -17,88 +17,114 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
 import { resolveDesktopWorkBuddyExe } from "./config.mjs";
+import { acquireIgnitionLock } from "./child-session-sender.mjs";
 
+const execFileP = promisify(execFile);
 const IS_WIN = process.platform === "win32";
-const DATA_DIR = path.join(os.homedir(), ".workbuddy-dispatcher");
-const IGNITION_LOCK_FILE = path.join(DATA_DIR, "ignition.lock");
+const FAST_PROBE_CACHE_MS = 10_000;
+const fastProbeCache = new Map();
+const fastProbeInFlight = new Map();
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-async function acquireIgnitionLock({ waitMs = 60_000, staleMs = 45_000 } = {}) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  const t0 = Date.now();
-  const deadline = t0 + waitMs;
-
-  while (Date.now() < deadline) {
-    try {
-      const fd = fs.openSync(IGNITION_LOCK_FILE, "wx");
-      try {
-        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, engine: "fast", acquiredAt: Date.now() }), "utf8");
-      } finally {
-        fs.closeSync(fd);
-      }
-      let released = false;
-      return {
-        waitedMs: Date.now() - t0,
-        release() {
-          if (released) return;
-          released = true;
-          try { fs.unlinkSync(IGNITION_LOCK_FILE); } catch {}
-        }
-      };
-    } catch (err) {
-      if (err?.code !== "EEXIST") throw err;
-      try {
-        const st = fs.statSync(IGNITION_LOCK_FILE);
-        if (Date.now() - st.mtimeMs > staleMs) {
-          fs.unlinkSync(IGNITION_LOCK_FILE);
-          continue;
-        }
-      } catch {}
-      await sleep(300);
-    }
+/**
+ * Non-blocking, short-cached Windows process check for Desktop WorkBuddy (uses fast native tasklist.exe, ~40ms).
+ */
+export async function probeFastDesktopStatusAsync(edition = "cn", exePath = null) {
+  const key = edition === "ai" ? "ai" : "cn";
+  const resolved = exePath || resolveDesktopWorkBuddyExe(key);
+  const now = Date.now();
+  const cached = fastProbeCache.get(key);
+  if (cached && now - cached.at < FAST_PROBE_CACHE_MS) {
+    return { ...cached.val, exePath: resolved || cached.val.exePath || null };
   }
-
-  throw new Error(`Timed out waiting ${Math.round(waitMs / 1000)}s for WorkBuddy ignition lock`);
+  if (fastProbeInFlight.has(key)) {
+    return fastProbeInFlight.get(key);
+  }
+  const p = (async () => {
+    let running = false;
+    if (IS_WIN) {
+      try {
+        const { stdout } = await execFileP("tasklist.exe", ["/NH", "/FO", "CSV"], {
+          encoding: "utf8",
+          windowsHide: true,
+          timeout: 4000,
+          maxBuffer: 4 * 1024 * 1024
+        });
+        const lines = String(stdout || "").split(/\r?\n/);
+        running = lines.some((line) => {
+          const m = line.match(/^"([^"]+)"/);
+          if (!m) return false;
+          const proc = m[1];
+          const isAi = /^WorkBuddyAI/i.test(proc);
+          if (key === "ai") return isAi;
+          return /^WorkBuddy/i.test(proc) && !isAi;
+        });
+      } catch {}
+    }
+    const val = {
+      ok: IS_WIN && Boolean(resolved || running),
+      running,
+      exePath: resolved || null
+    };
+    fastProbeCache.set(key, { val, at: Date.now() });
+    return val;
+  })().finally(() => {
+    fastProbeInFlight.delete(key);
+  });
+  fastProbeInFlight.set(key, p);
+  return p;
 }
 
 /**
  * Quick non-intrusive check whether Desktop WorkBuddy is installed / running for fast-sender.
  */
 export function probeFastDesktopStatus(edition = "cn", exePath = null) {
-  const resolved = exePath || resolveDesktopWorkBuddyExe(edition);
+  const key = edition === "ai" ? "ai" : "cn";
+  const resolved = exePath || resolveDesktopWorkBuddyExe(key);
+  const now = Date.now();
+  const cached = fastProbeCache.get(key);
+  if (cached && now - cached.at < FAST_PROBE_CACHE_MS) {
+    return { ...cached.val, exePath: resolved || cached.val.exePath || null };
+  }
   let running = false;
   if (IS_WIN) {
-    const pattern = edition === "ai" ? "WorkBuddyAI*" : "WorkBuddy*";
     try {
-      const out = execFileSync(
-        "powershell.exe",
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          `(Get-Process -Name '${pattern}' -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -notmatch 'WorkBuddyAI' -or '${pattern}' -eq 'WorkBuddyAI*' } | Measure-Object).Count`
-        ],
-        { encoding: "utf8", windowsHide: true, timeout: 4000 }
-      ).trim();
-      running = Number(out) > 0;
+      const out = execFileSync("tasklist.exe", ["/NH", "/FO", "CSV"], {
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 4000,
+        maxBuffer: 4 * 1024 * 1024
+      });
+      const lines = String(out || "").split(/\r?\n/);
+      running = lines.some((line) => {
+        const m = line.match(/^"([^"]+)"/);
+        if (!m) return false;
+        const proc = m[1];
+        const isAi = /^WorkBuddyAI/i.test(proc);
+        if (key === "ai") return isAi;
+        return /^WorkBuddy/i.test(proc) && !isAi;
+      });
     } catch {}
   }
-  return {
+  const val = {
     ok: IS_WIN && Boolean(resolved || running),
     running,
     exePath: resolved || null
   };
+  fastProbeCache.set(key, { val, at: Date.now() });
+  return val;
 }
 
 /**
- * Execute invisible fast-paste send on Windows using STA PowerShell + Win32 APIs.
+ * Execute invisible fast-paste send on Windows using async STA PowerShell + Win32 APIs.
  */
-function runWin32InvisibleSend({ promptFile, exePath, edition = "cn", newChat = true }) {
+async function runWin32InvisibleSend({ promptFile, exePath, edition = "cn", newChat = true }) {
   const isAi = edition === "ai";
   const procPattern = isAi ? "WorkBuddyAI*" : "WorkBuddy*";
   const escapedPrompt = promptFile.replaceAll("'", "''");
@@ -287,12 +313,13 @@ finally {
 `;
 
   const encoded = Buffer.from(psScript, "utf16le").toString("base64");
-  const out = execFileSync(
+  const { stdout } = await execFileP(
     "powershell.exe",
     ["-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", encoded],
     { encoding: "utf8", windowsHide: true, timeout: 30_000 }
-  ).trim();
+  );
 
+  const out = String(stdout || "").trim();
   const lastLine = out.split(/\r?\n/).filter(Boolean).pop() || "{}";
   return JSON.parse(lastLine);
 }
@@ -302,7 +329,7 @@ finally {
  * for the rate-limit banner ("消耗积分使用该模型"). If detected, performs one ~200ms
  * invisible click on the exact OCR word bounding box and restores focus immediately.
  */
-function checkAndConfirmCreditBannerBackground({ edition = "cn" } = {}) {
+async function checkAndConfirmCreditBannerBackground({ edition = "cn" } = {}) {
   if (!IS_WIN) return { checked: false, confirmed: false };
   const procPattern = edition === "ai" ? "WorkBuddyAI*" : "WorkBuddy*";
   const psOcr = `
@@ -440,11 +467,12 @@ finally {
 
   try {
     const encoded = Buffer.from(psOcr, "utf16le").toString("base64");
-    const out = execFileSync(
+    const { stdout } = await execFileP(
       "powershell.exe",
       ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
       { encoding: "utf8", windowsHide: true, timeout: 12_000 }
-    ).trim();
+    );
+    const out = String(stdout || "").trim();
     const last = out.split(/\r?\n/).filter(Boolean).pop() || "{}";
     return JSON.parse(last);
   } catch {
@@ -476,7 +504,7 @@ export async function sendPromptViaFast({
 
   try {
     fs.writeFileSync(tmpPromptFile, String(prompt), "utf8");
-    const res = runWin32InvisibleSend({
+    const res = await runWin32InvisibleSend({
       promptFile: tmpPromptFile,
       exePath: resolvedExe,
       edition,
@@ -487,7 +515,7 @@ export async function sendPromptViaFast({
     let creditConfirmed = false;
     if (autoConfirmCredits) {
       await sleep(4500);
-      const ocrRes = checkAndConfirmCreditBannerBackground({ edition });
+      const ocrRes = await checkAndConfirmCreditBannerBackground({ edition });
       creditConfirmed = Boolean(ocrRes?.confirmed);
     }
 

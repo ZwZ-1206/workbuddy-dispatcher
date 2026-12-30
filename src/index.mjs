@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * workbuddy-dispatcher v1.5.0 — Universal local stdio MCP server + Dual-Mode Control Console
- * - Works with Antigravity (native MCP App side-pane & sidebar console), Claude Code, Codex CLI,
- *   Cursor, and WorkBuddy self-orchestration (with mandatory anti-recursion guardrail).
- * - Default backend: Silent Desktop WorkBuddy CDP channel (staggered parallel ignition, zero focus stealing).
- * - Optional fallback backend: Headless CodeBuddy/WorkBuddy CLI (`WORKBUDDY_BACKEND=cli`).
+ * workbuddy-dispatcher v2.0.0 — Universal local stdio MCP server + Dual-Mode Control Console
+ * - Works with Antigravity (native MCP App side-pane & sidebar console), DeepSeek Harness,
+ *   Claude Code, Codex CLI, Cursor, and WorkBuddy self-orchestration (with anti-recursion guardrail).
+ * - Default backend: Zero-disruption Windows Child Session (`desktop-childsession` via BgDesk, 0 focus loss).
+ * - Fallback/optional backends: `desktop-fast` (Win11 Home), `desktop-cdp` (AI/legacy CDP), `cli` (CodeBuddy CLI).
  */
 
 import fs from "node:fs";
@@ -12,14 +12,23 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { getUiCapability } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod";
-import { resolveWorkBuddyInstall } from "./config.mjs";
+import { resolveWorkBuddyInstall, warmupDesktopExeCache } from "./config.mjs";
 import { loadConsoleConfig, saveConsoleConfig } from "./console-config.mjs";
 import { executeDispatchLoop } from "./dispatcher.mjs";
 import { probeCdpPort, inspectWorkBuddyViaCdp, reconnectWorkBuddyCdp } from "./cdp-sender.mjs";
-import { probeFastDesktopStatus } from "./fast-sender.mjs";
+import { probeFastDesktopStatusAsync } from "./fast-sender.mjs";
+import {
+  probeChildSessionStatus,
+  startChildSessionHost,
+  openChildSessionWorkplace,
+  captureChildSessionFrame,
+  performChildSessionAction,
+  closeChildSessionStream
+} from "./child-session-sender.mjs";
 import { startDashboard } from "./dashboard.mjs";
-import { getCheckinStatus, configureCheckin, runCheckinNow } from "./checkin-scheduler.mjs";
+import { getCheckinStatusAsync, configureCheckin, runCheckinNow } from "./checkin-scheduler.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_SCRIPT_PATH = path.resolve(__dirname, "index.mjs");
@@ -27,38 +36,58 @@ const CONSOLE_HTML_PATH = path.resolve(__dirname, "..", "dist", "console-app.htm
 const CONSOLE_APP_URI = "ui://workbuddy-console/app.html";
 
 const dashboard = await startDashboard();
+warmupDesktopExeCache();
 
+let cleanedUp = false;
 const cleanup = () => {
+  if (cleanedUp) return;
+  cleanedUp = true;
+  try { closeChildSessionStream(); } catch {}
   try { dashboard.close(); } catch {}
 };
 process.on("SIGINT", () => { cleanup(); process.exit(0); });
 process.on("SIGTERM", () => { cleanup(); process.exit(0); });
 process.on("exit", cleanup);
+process.on("unhandledRejection", (err) => {
+  console.error("[workbuddy-dispatcher] unhandledRejection:", err?.message || err);
+});
+process.stdin.on("end", () => { cleanup(); process.exit(0); });
+process.stdin.on("close", () => { cleanup(); process.exit(0); });
 
 const server = new McpServer({
   name: "workbuddy-dispatcher",
-  version: "1.6.0"
+  version: "2.0.0"
 });
 
 async function buildConsolePayload({ includeLivePreview = true, maxPreviewChars = 800, forceCheckinRefresh = false } = {}) {
   const install = resolveWorkBuddyInstall();
   const config = loadConsoleConfig();
-  const checkin = getCheckinStatus(forceCheckinRefresh);
-  const cdpProbe = install.backend === "desktop-cdp" ? await probeCdpPort(install.cdpPort, 1200) : null;
-  const fastProbe = install.backend === "desktop-fast" ? probeFastDesktopStatus(install.edition, install.desktopExePath) : null;
+  const [checkin, childSession, cdpProbe, fastProbe, snap] = await Promise.all([
+    getCheckinStatusAsync(forceCheckinRefresh),
+    probeChildSessionStatus(false),
+    install.backend === "desktop-cdp" ? probeCdpPort(install.cdpPort, 800) : Promise.resolve(null),
+    install.backend === "desktop-fast" || install.backend === "desktop-childsession"
+      ? probeFastDesktopStatusAsync(install.edition, install.desktopExePath)
+      : Promise.resolve(null),
+    typeof dashboard.getSnapshot === "function" ? dashboard.getSnapshot() : Promise.resolve(null)
+  ]);
   const desktopLive =
     install.backend === "desktop-cdp" && includeLivePreview && cdpProbe?.ok
       ? await inspectWorkBuddyViaCdp({ port: install.cdpPort, maxChars: maxPreviewChars })
-      : { ok: Boolean(fastProbe?.ok), reachable: Boolean(fastProbe?.running), isBusy: false };
-  const snap = typeof dashboard.getSnapshot === "function" ? dashboard.getSnapshot() : null;
+      : install.backend === "desktop-childsession"
+        ? { ok: Boolean(childSession.ready || fastProbe?.ok), reachable: Boolean(childSession.ready), isBusy: false }
+        : { ok: Boolean(fastProbe?.ok), reachable: Boolean(fastProbe?.running), isBusy: false };
   return {
-    ok: install.backend === "desktop-fast"
-      ? Boolean(fastProbe?.ok)
-      : install.backend === "desktop-cdp"
-        ? Boolean(cdpProbe?.ok || install.desktopExePath)
-        : Boolean(install.cliPath),
+    ok: install.backend === "desktop-childsession"
+      ? Boolean(childSession.ready || fastProbe?.ok)
+      : install.backend === "desktop-fast"
+        ? Boolean(fastProbe?.ok)
+        : install.backend === "desktop-cdp"
+          ? Boolean(cdpProbe?.ok || install.desktopExePath)
+          : Boolean(install.cliPath),
     config,
     checkin,
+    childSession,
     backend: install.backend,
     edition: install.edition,
     cdpPort: install.cdpPort,
@@ -144,136 +173,262 @@ server.registerTool(
 );
 
 // 3. App-only tools (called exclusively by the Console UI over JSON-RPC, hidden from LLM)
-server.registerTool(
-  "console_get_state",
-  {
-    title: "Console Get State",
-    description: "Internal app-only state reader for the WorkBuddy Control Console.",
-    inputSchema: {},
-    _meta: {
-      ui: { visibility: ["app"] }
-    }
-  },
-  async () => {
-    const payload = await buildConsolePayload({ includeLivePreview: true, maxPreviewChars: 600 });
-    return {
-      content: [{ type: "text", text: "ok" }],
-      structuredContent: payload
-    };
-  }
-);
+// Automatically disabled at handshake for non-MCP-App hosts (Claude Code, Codex, Cursor, WorkBuddy self-drive)
+const appOnlyTools = [];
 
-server.registerTool(
-  "console_save_config",
-  {
-    title: "Console Save Config",
-    description: "Internal app-only live config writer for the WorkBuddy Control Console.",
-    inputSchema: {
-      brain: z.enum(["antigravity", "dsh", "claude-code", "codex", "cursor", "workbuddy"]).optional(),
-      workerEdition: z.enum(["cn", "ai"]).optional(),
-      backend: z.enum(["fast", "cdp", "cli"]).optional(),
-      defaultTier: z.enum(["free", "flagship"]).optional(),
-      maxConcurrent: z.number().int().min(1).max(6).optional(),
-      antiRecursion: z.boolean().optional(),
-      autoConfirmCredits: z.boolean().optional(),
-      cdpPort: z.number().int().min(1024).max(65535).optional()
+appOnlyTools.push(
+  server.registerTool(
+    "console_get_state",
+    {
+      title: "Console Get State",
+      description: "Internal app-only state reader for the WorkBuddy Control Console.",
+      inputSchema: {},
+      _meta: {
+        ui: { visibility: ["app"] }
+      }
     },
-    _meta: {
-      ui: { visibility: ["app"] }
+    async () => {
+      const payload = await buildConsolePayload({ includeLivePreview: true, maxPreviewChars: 600 });
+      return {
+        content: [{ type: "text", text: "ok" }],
+        structuredContent: payload
+      };
     }
-  },
-  async (patch) => {
-    saveConsoleConfig(patch || {});
-    if (typeof dashboard.broadcast === "function") dashboard.broadcast();
-    const payload = await buildConsolePayload({ includeLivePreview: true, maxPreviewChars: 600 });
-    return {
-      content: [{ type: "text", text: "saved" }],
-      structuredContent: payload
-    };
-  }
+  )
 );
 
-server.registerTool(
-  "console_save_checkin",
-  {
-    title: "Console Save Daily Check-in",
-    description: "Internal app-only Windows Task Scheduler writer for WorkBuddy daily 100-credit check-in.",
-    inputSchema: {
-      enabled: z.boolean().optional(),
-      time: z.string().regex(/^([01]\d|2[0-3]):([0-5]\d)$/).optional()
+appOnlyTools.push(
+  server.registerTool(
+    "console_save_config",
+    {
+      title: "Console Save Config",
+      description: "Internal app-only live config writer for the WorkBuddy Control Console.",
+      inputSchema: {
+        brain: z.enum(["antigravity", "dsh", "claude-code", "codex", "cursor", "workbuddy"]).optional(),
+        workerEdition: z.enum(["cn", "ai"]).optional(),
+        backend: z.enum(["child", "fast", "cdp", "cli"]).optional(),
+        defaultTier: z.enum(["free", "flagship"]).optional(),
+        maxConcurrent: z.number().int().min(1).max(6).optional(),
+        antiRecursion: z.boolean().optional(),
+        autoConfirmCredits: z.boolean().optional(),
+        cdpPort: z.number().int().min(1024).max(65535).optional()
+      },
+      _meta: {
+        ui: { visibility: ["app"] }
+      }
     },
-    _meta: {
-      ui: { visibility: ["app"] }
+    async (patch) => {
+      saveConsoleConfig(patch || {});
+      if (typeof dashboard.broadcast === "function") dashboard.broadcast();
+      const payload = await buildConsolePayload({ includeLivePreview: true, maxPreviewChars: 600 });
+      return {
+        content: [{ type: "text", text: "saved" }],
+        structuredContent: payload
+      };
     }
-  },
-  async (patch) => {
-    configureCheckin(patch || {});
-    if (typeof dashboard.broadcast === "function") dashboard.broadcast();
-    const payload = await buildConsolePayload({ includeLivePreview: true, maxPreviewChars: 600, forceCheckinRefresh: true });
-    return {
-      content: [{ type: "text", text: "checkin_saved" }],
-      structuredContent: payload
-    };
-  }
+  )
 );
 
-server.registerTool(
-  "console_run_checkin",
-  {
-    title: "Console Run Daily Check-in",
-    description: "Internal app-only trigger to run WorkBuddy daily check-in immediately in background.",
-    inputSchema: {
-      force: z.boolean().optional()
+appOnlyTools.push(
+  server.registerTool(
+    "console_save_checkin",
+    {
+      title: "Console Save Daily Check-in",
+      description: "Internal app-only Windows Task Scheduler writer for WorkBuddy daily 100-credit check-in.",
+      inputSchema: {
+        enabled: z.boolean().optional(),
+        time: z.string().regex(/^([01]\d|2[0-3]):([0-5]\d)$/).optional()
+      },
+      _meta: {
+        ui: { visibility: ["app"] }
+      }
     },
-    _meta: {
-      ui: { visibility: ["app"] }
+    async (patch) => {
+      await configureCheckin(patch || {});
+      if (typeof dashboard.broadcast === "function") dashboard.broadcast();
+      const payload = await buildConsolePayload({ includeLivePreview: true, maxPreviewChars: 600, forceCheckinRefresh: true });
+      return {
+        content: [{ type: "text", text: "checkin_saved" }],
+        structuredContent: payload
+      };
     }
-  },
-  async ({ force = false } = {}) => {
-    const res = runCheckinNow({ force });
-    return {
-      content: [{ type: "text", text: "checkin_started" }],
-      structuredContent: res
-    };
-  }
+  )
 );
 
-server.registerTool(
-  "console_reconnect_cdp",
-  {
-    title: "Console Reconnect CDP",
-    description: "Internal app-only one-click recovery that restarts WorkBuddy with --remote-debugging-port when offline (e.g. after auto-update).",
-    inputSchema: {},
-    _meta: {
-      ui: { visibility: ["app"] }
+appOnlyTools.push(
+  server.registerTool(
+    "console_run_checkin",
+    {
+      title: "Console Run Daily Check-in",
+      description: "Internal app-only trigger to run WorkBuddy daily check-in immediately in background.",
+      inputSchema: {
+        force: z.boolean().optional()
+      },
+      _meta: {
+        ui: { visibility: ["app"] }
+      }
+    },
+    async ({ force = false } = {}) => {
+      const res = runCheckinNow({ force });
+      return {
+        content: [{ type: "text", text: "checkin_started" }],
+        structuredContent: res
+      };
     }
-  },
-  async () => {
-    const install = resolveWorkBuddyInstall();
-    await reconnectWorkBuddyCdp({
-      port: install.cdpPort,
-      exePath: install.desktopExePath,
-      edition: install.edition
-    });
-    if (typeof dashboard.broadcast === "function") dashboard.broadcast();
-    const payload = await buildConsolePayload({ includeLivePreview: true, maxPreviewChars: 600, forceCheckinRefresh: true });
-    return {
-      content: [{ type: "text", text: "cdp_reconnected" }],
-      structuredContent: payload
-    };
-  }
+  )
 );
+
+appOnlyTools.push(
+  server.registerTool(
+    "console_reconnect_cdp",
+    {
+      title: "Console Reconnect CDP",
+      description: "Internal app-only one-click recovery that restarts WorkBuddy with --remote-debugging-port when offline (e.g. after auto-update).",
+      inputSchema: {},
+      _meta: {
+        ui: { visibility: ["app"] }
+      }
+    },
+    async () => {
+      const install = resolveWorkBuddyInstall();
+      await reconnectWorkBuddyCdp({
+        port: install.cdpPort,
+        exePath: install.desktopExePath,
+        edition: install.edition
+      });
+      if (typeof dashboard.broadcast === "function") dashboard.broadcast();
+      const payload = await buildConsolePayload({ includeLivePreview: true, maxPreviewChars: 600, forceCheckinRefresh: true });
+      return {
+        content: [{ type: "text", text: "cdp_reconnected" }],
+        structuredContent: payload
+      };
+    }
+  )
+);
+
+appOnlyTools.push(
+  server.registerTool(
+    "console_child_start",
+    {
+      title: "Console Start Child Session",
+      description: "Internal app-only trigger to start Windows Child Session host via BgDesk.",
+      inputSchema: {},
+      _meta: { ui: { visibility: ["app"] } }
+    },
+    async () => {
+      const res = await startChildSessionHost();
+      if (typeof dashboard.broadcast === "function") dashboard.broadcast();
+      const payload = await buildConsolePayload({ includeLivePreview: false });
+      return {
+        content: [{ type: "text", text: "child_session_starting" }],
+        structuredContent: { ...payload, startResult: res }
+      };
+    }
+  )
+);
+
+appOnlyTools.push(
+  server.registerTool(
+    "console_child_frame",
+    {
+      title: "Console Child Session Frame",
+      description: "Internal app-only low-latency JPEG frame reader (with sinceRev delta skip) for the embedded Live Viewport.",
+      inputSchema: {
+        maxWidth: z.number().int().min(320).max(1440).optional(),
+        quality: z.number().int().min(40).max(92).optional(),
+        force: z.boolean().optional(),
+        sinceRev: z.number().int().min(0).optional()
+      },
+      _meta: { ui: { visibility: ["app"] } }
+    },
+    async ({ maxWidth = 960, quality = 74, force = false, sinceRev = 0 } = {}) => {
+      const frame = await captureChildSessionFrame({ maxWidth, quality, force, sinceRev });
+      return {
+        content: [{ type: "text", text: frame.ok ? (frame.unchanged ? "frame_unchanged" : "frame_ok") : String(frame.reason || "frame_err") }],
+        structuredContent: frame
+      };
+    }
+  )
+);
+
+appOnlyTools.push(
+  server.registerTool(
+    "console_child_action",
+    {
+      title: "Console Child Session Action",
+      description: "Internal app-only interactive click/key/scroll/launch bridge for the Live Viewport.",
+      inputSchema: {
+        action: z.enum(["click", "key", "scroll", "launch_workbuddy"]),
+        x: z.number().optional(),
+        y: z.number().optional(),
+        keys: z.string().max(64).optional(),
+        direction: z.enum(["up", "down"]).optional()
+      },
+      _meta: { ui: { visibility: ["app"] } }
+    },
+    async (args) => {
+      const install = resolveWorkBuddyInstall();
+      const res = await performChildSessionAction({
+        ...args,
+        edition: install.edition,
+        exePath: install.desktopExePath
+      });
+      return {
+        content: [{ type: "text", text: "action_ok" }],
+        structuredContent: res
+      };
+    }
+  )
+);
+
+appOnlyTools.push(
+  server.registerTool(
+    "console_child_workplace",
+    {
+      title: "Console Open Child Session Workplace",
+      description: "Internal app-only trigger to open BgDesk 31fps standalone app window.",
+      inputSchema: {},
+      _meta: { ui: { visibility: ["app"] } }
+    },
+    async () => {
+      const res = await openChildSessionWorkplace();
+      return {
+        content: [{ type: "text", text: "workplace_opened" }],
+        structuredContent: res
+      };
+    }
+  )
+);
+
+// Enforce strict app-only isolation: hide & disable console_* tools on MCP hosts that do not support SEP-1865 UI
+server.server.oninitialized = () => {
+  try {
+    const caps = server.server.getClientCapabilities?.();
+    const clientName = String(server.server.getClientVersion?.()?.name || "");
+    if (!caps && !clientName) return;
+    const supportsMcpApps =
+      Boolean(getUiCapability(caps)) ||
+      Boolean(caps?.experimental?.["io.modelcontextprotocol/ui"]) ||
+      Boolean(caps?.extensions?.["com.google.antigravity/ui"]) ||
+      /antigravity|jetski/i.test(clientName);
+    if (!supportsMcpApps) {
+      for (const tool of appOnlyTools) {
+        if (tool && typeof tool.disable === "function") tool.disable();
+      }
+    }
+  } catch {}
+};
 
 // 4. Universal status tool (compatible with every MCP host)
 server.tool(
   "workbuddy_bridge_status",
-  "Silently inspect WorkBuddy dispatch backend, live running task status, concurrent activeTasks, and real-time Desktop WorkBuddy UI progress (isBusy, activeModel, latestText) over CDP without stealing focus or taking screenshots.",
+  "Silently inspect WorkBuddy dispatch backend (Child Session / Fast / CDP / CLI), live running task status, concurrent activeTasks, and real-time Desktop WorkBuddy progress without stealing focus or taking host screenshots.",
   {
     includeLivePreview: z
       .boolean()
       .optional()
       .default(true)
-      .describe("When true (default), silently reads Desktop WorkBuddy's current busy state and latest output text over CDP without stealing focus."),
+      .describe("When true (default), silently reads Desktop WorkBuddy's current status/output via Child Session OCR or CDP without stealing host focus."),
     maxPreviewChars: z
       .number()
       .int()
@@ -337,7 +492,7 @@ server.tool(
 // 5. Universal dispatch tool (supports staggered parallel fan-out + anti-recursion guardrails)
 server.tool(
   "dispatch_workbuddy",
-  "Dispatch a heavy read-only codebase exploration, audit, or browser research task to local WorkBuddy (silent Desktop CDP channel with staggered parallel ignition and zero focus stealing). Set waitForCompletion=false for long or parallel tasks (>2 min) and poll progress silently with workbuddy_bridge_status.",
+  "Dispatch a heavy read-only codebase exploration, audit, or browser research task to local WorkBuddy (zero-disruption Child Session by default, with Fast / CDP / CLI fallback and staggered parallel ignition). Set waitForCompletion=false for long or parallel tasks (>2 min) and poll progress silently with workbuddy_bridge_status.",
   {
     task: z
       .string()

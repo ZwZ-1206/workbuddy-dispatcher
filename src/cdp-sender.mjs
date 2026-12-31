@@ -14,10 +14,13 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { resolveDesktopWorkBuddyExe } from "./config.mjs";
 import { acquireIgnitionLock } from "./child-session-sender.mjs";
+
+const execFileP = promisify(execFile);
 
 const IS_WIN = process.platform === "win32";
 const DEFAULT_CDP_PORT = Number(process.env.WORKBUDDY_CDP_PORT) || 9222;
@@ -49,7 +52,7 @@ export async function probeCdpPort(port = DEFAULT_CDP_PORT, timeoutMs = 1500) {
  * On Windows, silently close any blocking Win32 update dialog ("无法安装必要的更新")
  * using PostMessage(WM_CLOSE) without touching the mouse or stealing focus.
  */
-export function dismissBlockingUpdateDialogWin32() {
+export async function dismissBlockingUpdateDialogWin32() {
   if (!IS_WIN) return false;
   const psScript = `
 Add-Type @"
@@ -82,53 +85,61 @@ public class WbModalGuard {
 [WbModalGuard]::CloseUpdateModals()
 `;
   try {
-    const out = execFileSync(
+    const { stdout } = await execFileP(
       "powershell.exe",
       ["-NoProfile", "-NonInteractive", "-Command", psScript],
       { encoding: "utf8", windowsHide: true, timeout: 5000 }
-    ).trim();
-    return Number(out) > 0;
+    );
+    return Number(String(stdout || "").trim()) > 0;
   } catch {
     return false;
   }
 }
 
-function isWorkBuddyRunningWin32(exePath) {
+async function isWorkBuddyRunningWin32(exePath) {
   if (!IS_WIN) return false;
   const base = exePath ? path.basename(exePath, path.extname(exePath)) : "WorkBuddy";
-  // Match both legacy `WorkBuddy` and updated multi-process `WorkBuddy-app`
-  const pattern = /WorkBuddyAI/i.test(base) ? "WorkBuddyAI*" : "WorkBuddy*";
+  const wantAi = /WorkBuddy\s*AI/i.test(base);
   try {
-    const out = execFileSync(
-      "powershell.exe",
-      [
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        `(Get-Process -Name '${pattern}' -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -notmatch 'WorkBuddyAI' -or '${pattern}' -eq 'WorkBuddyAI*' } | Measure-Object).Count`
-      ],
-      { encoding: "utf8", windowsHide: true, timeout: 4000 }
-    ).trim();
-    return Number(out) > 0;
+    const { stdout } = await execFileP("tasklist.exe", ["/NH", "/FO", "CSV"], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 4000,
+      maxBuffer: 4 * 1024 * 1024
+    });
+    const rows = [];
+    for (const line of String(stdout || "").split(/\r?\n/)) {
+      const m = line.match(/^"([^"]*)","([^"]*)","([^"]*)","([^"]*)"/);
+      if (!m) continue;
+      rows.push({ proc: m[1], pid: Number(m[2]), sessId: Number(m[4]) });
+    }
+    const selfRow = rows.find((r) => r.pid === process.pid && Number.isInteger(r.sessId));
+    const curSid = selfRow ? selfRow.sessId : null;
+    return rows.some((r) => {
+      if (curSid !== null && r.sessId !== curSid) return false;
+      const isAi = /^WorkBuddy\s*AI/i.test(r.proc);
+      return wantAi ? isAi : /^WorkBuddy/i.test(r.proc) && !isAi;
+    });
   } catch {
     return false;
   }
 }
 
-function stopWorkBuddyWin32(exePath) {
+async function stopWorkBuddyWin32(exePath) {
   if (!IS_WIN) return;
   const base = exePath ? path.basename(exePath, path.extname(exePath)) : "WorkBuddy";
-  const isAi = /WorkBuddyAI/i.test(base);
-  const pattern = isAi ? "WorkBuddyAI*" : "WorkBuddy*";
+  const isAi = /WorkBuddy\s*AI/i.test(base);
+  const pattern = isAi ? "WorkBuddy*AI*" : "WorkBuddy*";
   const psStop = `
-$procs = Get-Process -Name '${pattern}' -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -notmatch 'WorkBuddyAI' -or '${pattern}' -eq 'WorkBuddyAI*' }
+$curSid = (Get-Process -Id $PID).SessionId
+$procs = Get-Process -Name '${pattern}' -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $curSid -and ($_.ProcessName -notmatch 'WorkBuddy\\s*AI' -or ${isAi ? "$true" : "$false"}) }
 foreach ($p in $procs) { try { $p.CloseMainWindow() | Out-Null } catch {} }
 Start-Sleep -Milliseconds 1800
-$left = Get-Process -Name '${pattern}' -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -notmatch 'WorkBuddyAI' -or '${pattern}' -eq 'WorkBuddyAI*' }
+$left = Get-Process -Name '${pattern}' -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $curSid -and ($_.ProcessName -notmatch 'WorkBuddy\\s*AI' -or ${isAi ? "$true" : "$false"}) }
 foreach ($p in $left) { try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {} }
 `;
   try {
-    execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", psStop], {
+    await execFileP("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", psStop], {
       encoding: "utf8",
       windowsHide: true,
       timeout: 10_000
@@ -150,40 +161,50 @@ export async function reconnectWorkBuddyCdp({ port = DEFAULT_CDP_PORT, exePath =
 
   const resolvedExe = exePath || resolveDesktopWorkBuddyExe(edition);
   if (!resolvedExe || !fs.existsSync(resolvedExe)) {
-    throw new Error("未找到 WorkBuddy 可执行文件，无法重启连接 CDP");
+    throw new Error("未找到对应版本的 WorkBuddy 可执行文件，无法重启连接 CDP");
   }
 
+  const lock = await acquireIgnitionLock();
   let restarted = false;
-  if (IS_WIN && isWorkBuddyRunningWin32(resolvedExe)) {
-    stopWorkBuddyWin32(resolvedExe);
-    restarted = true;
-    await sleep(600);
-  }
-
-  launchWorkBuddyDetached(resolvedExe, port);
-
-  const deadline = Date.now() + waitMs;
-  while (Date.now() < deadline) {
-    await sleep(600);
-    const probe = await probeCdpPort(port, 1200);
-    if (probe.ok) {
-      return { ok: true, restarted, port, exePath: resolvedExe };
+  try {
+    const afterLock = await probeCdpPort(port, 1200);
+    if (afterLock.ok) {
+      return { ok: true, alreadyOnline: true, port };
     }
+    if (IS_WIN && (await isWorkBuddyRunningWin32(resolvedExe))) {
+      await stopWorkBuddyWin32(resolvedExe);
+      restarted = true;
+      await sleep(600);
+    }
+
+    await launchWorkBuddyDetached(resolvedExe, port);
+
+    const deadline = Date.now() + waitMs;
+    while (Date.now() < deadline) {
+      await sleep(600);
+      const probe = await probeCdpPort(port, 1200);
+      if (probe.ok) {
+        return { ok: true, restarted, port, exePath: resolvedExe };
+      }
+    }
+  } finally {
+    lock.release();
   }
 
   throw new Error(`WorkBuddy 已重启，但等待 CDP ${port} 就绪超时 (${Math.round(waitMs / 1000)}s)`);
 }
 
-function launchWorkBuddyDetached(exePath, port) {
+async function launchWorkBuddyDetached(exePath, port) {
   if (IS_WIN) {
     // Use WMI Win32_Process.Create so the child survives parent shell exit cleanly
     const escaped = exePath.replace(/'/g, "''");
     const psCmd = `$cmd = '"' + '${escaped}' + '" --remote-debugging-port=${port}'; $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmd }; Write-Output $r.ReturnValue`;
-    const out = execFileSync(
+    const { stdout } = await execFileP(
       "powershell.exe",
       ["-NoProfile", "-NonInteractive", "-Command", psCmd],
       { encoding: "utf8", windowsHide: true, timeout: 6000 }
-    ).trim();
+    );
+    const out = String(stdout || "").trim();
     if (out !== "0") {
       throw new Error(`Win32_Process.Create returned code ${out}`);
     }
@@ -207,6 +228,7 @@ function launchWorkBuddyDetached(exePath, port) {
 export async function ensureWorkBuddyCdpReady({
   port = DEFAULT_CDP_PORT,
   exePath = null,
+  edition = "cn",
   launchTimeoutMs = 20_000
 } = {}) {
   const first = await probeCdpPort(port, 1500);
@@ -216,7 +238,7 @@ export async function ensureWorkBuddyCdpReady({
 
   // Maybe a startup modal is currently blocking the Electron main thread
   let modalDismissed = false;
-  if (IS_WIN && dismissBlockingUpdateDialogWin32()) {
+  if (IS_WIN && (await dismissBlockingUpdateDialogWin32())) {
     modalDismissed = true;
     await sleep(800);
     const afterModal = await probeCdpPort(port, 2000);
@@ -225,23 +247,16 @@ export async function ensureWorkBuddyCdpReady({
     }
   }
 
-  const resolvedExe = exePath || resolveDesktopWorkBuddyExe();
+  const resolvedExe = exePath || resolveDesktopWorkBuddyExe(edition);
   if (!resolvedExe || !fs.existsSync(resolvedExe)) {
     throw new Error(
-      `WorkBuddy CDP port ${port} is not reachable and Desktop executable could not be auto-detected. Set WORKBUDDY_EXE_PATH or launch WorkBuddy with --remote-debugging-port=${port}.`
+      `WorkBuddy (${edition}) CDP port ${port} is not reachable and Desktop executable could not be auto-detected. Set WORKBUDDY_EXE_PATH or launch WorkBuddy with --remote-debugging-port=${port}.`
     );
   }
 
-  if (IS_WIN && isWorkBuddyRunningWin32(resolvedExe)) {
+  if (IS_WIN && (await isWorkBuddyRunningWin32(resolvedExe))) {
     if (process.env.WORKBUDDY_CDP_AUTO_RESTART === "1") {
-      const procName = path.basename(resolvedExe, path.extname(resolvedExe));
-      try {
-        execFileSync(
-          "powershell.exe",
-          ["-NoProfile", "-NonInteractive", "-Command", `Get-Process -Name '${procName}' -ErrorAction SilentlyContinue | Stop-Process -Force`],
-          { windowsHide: true, timeout: 5000 }
-        );
-      } catch {}
+      await stopWorkBuddyWin32(resolvedExe);
       await sleep(1500);
     } else {
       throw new Error(
@@ -250,7 +265,7 @@ export async function ensureWorkBuddyCdpReady({
     }
   }
 
-  launchWorkBuddyDetached(resolvedExe, port);
+  await launchWorkBuddyDetached(resolvedExe, port);
 
   const deadline = Date.now() + launchTimeoutMs;
   while (Date.now() < deadline) {
@@ -261,7 +276,7 @@ export async function ensureWorkBuddyCdpReady({
       await sleep(1200);
       return { ok: true, launched: true, modalDismissed, page: probe.page };
     }
-    if (IS_WIN && dismissBlockingUpdateDialogWin32()) {
+    if (IS_WIN && (await dismissBlockingUpdateDialogWin32())) {
       modalDismissed = true;
     }
   }
@@ -269,13 +284,19 @@ export async function ensureWorkBuddyCdpReady({
   throw new Error(`Launched WorkBuddy (${resolvedExe}), but CDP port ${port} did not become ready within ${launchTimeoutMs}ms.`);
 }
 
-async function connectWorkBuddyCdp({ port = DEFAULT_CDP_PORT, exePath = null } = {}) {
-  const ready = await ensureWorkBuddyCdpReady({ port, exePath });
+async function connectWorkBuddyCdp({ port = DEFAULT_CDP_PORT, exePath = null, edition = "cn" } = {}) {
+  if (typeof WebSocket !== "function") {
+    throw new Error("Global WebSocket is unavailable in this Node.js runtime (requires Node.js 22+ or --experimental-websocket)");
+  }
+  const ready = await ensureWorkBuddyCdpReady({ port, exePath, edition });
   const page = ready.page;
 
   const ws = new WebSocket(page.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("CDP WebSocket connect timeout")), 5000);
+    const timer = setTimeout(() => {
+      try { ws.close(); } catch {}
+      reject(new Error("CDP WebSocket connect timeout"));
+    }, 5000);
     ws.onopen = () => { clearTimeout(timer); resolve(); };
     ws.onerror = (e) => { clearTimeout(timer); reject(new Error(`CDP WebSocket error: ${e?.message || "unknown"}`)); };
   });
@@ -350,6 +371,7 @@ export async function sendPromptViaCdp({
   newChat = false,
   port = DEFAULT_CDP_PORT,
   exePath = null,
+  edition = "cn",
   autoConfirmCredits = undefined
 }) {
   const text = String(prompt || "").trim();
@@ -360,7 +382,7 @@ export async function sendPromptViaCdp({
   let ws = null;
 
   try {
-    const conn = await connectWorkBuddyCdp({ port, exePath });
+    const conn = await connectWorkBuddyCdp({ port, exePath, edition });
     ws = conn.ws;
     const { send, launched, modalDismissed } = conn;
     // If a settings overlay modal is covering the composer, silently dismiss it first
@@ -562,6 +584,14 @@ export async function inspectWorkBuddyViaCdp({
   maxChars = 1600,
   timeoutMs = 2500
 } = {}) {
+  if (typeof WebSocket !== "function") {
+    return {
+      ok: false,
+      reachable: false,
+      port,
+      reason: "websocket_unavailable"
+    };
+  }
   const probe = await probeCdpPort(port, Math.min(timeoutMs, 1500));
   if (!probe.ok || !probe.page?.webSocketDebuggerUrl) {
     return {
@@ -575,7 +605,10 @@ export async function inspectWorkBuddyViaCdp({
   const ws = new WebSocket(probe.page.webSocketDebuggerUrl);
   try {
     await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("CDP WebSocket connect timeout")), timeoutMs);
+      const timer = setTimeout(() => {
+        try { ws.close(); } catch {}
+        reject(new Error("CDP WebSocket connect timeout"));
+      }, timeoutMs);
       ws.onopen = () => { clearTimeout(timer); resolve(); };
       ws.onerror = (e) => { clearTimeout(timer); reject(new Error(`CDP WebSocket error: ${e?.message || "unknown"}`)); };
     });

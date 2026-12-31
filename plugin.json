@@ -1,0 +1,14 @@
+{
+  "name": "workbuddy-dispatcher",
+  "displayName": "WorkBuddy 控制台",
+  "version": "2.0.1",
+  "description": "Zero-disruption local WorkBuddy dispatcher & glassmorphic Control Console (Windows Child Session 0-focus engine, ~330ms WS live viewport, staggered parallel lock, and daily check-in).",
+  "logo": "assets/logo.svg",
+  "homepage": "https://github.com/ZwZ-1206/workbuddy-dispatcher",
+  "repository": "https://github.com/ZwZ-1206/workbuddy-dispatcher",
+  "suggestedPrompts": [
+    "打开 WorkBuddy 控制台查看离屏监工和当前配置",
+    "用 WorkBuddy 并发扫描这个仓库的核心模块并输出报告",
+    "派 WorkBuddy 用本地已登录 Chrome 后台调研相关资料"
+  ]
+}

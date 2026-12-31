@@ -64,15 +64,44 @@ export function normalizeConsoleConfig(raw = {}) {
   };
 }
 
-export function loadConsoleConfig() {
+export function readPersistedConsoleConfig() {
   const filePath = getConsoleConfigPath();
   try {
     if (fs.existsSync(filePath)) {
-      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
-      return normalizeConsoleConfig(parsed);
+      const raw = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
     }
   } catch {}
-  return normalizeConsoleConfig(DEFAULT_CONSOLE_CONFIG);
+  return null;
+}
+
+export function loadConsoleConfig(env = process.env) {
+  const persisted = readPersistedConsoleConfig() || {};
+  const envDefaults = {};
+  const envEdition = String(env.WORKBUDDY_EDITION || "").trim().toLowerCase();
+  if (VALID_EDITIONS.includes(envEdition)) envDefaults.workerEdition = envEdition;
+  const envBackend = String(env.WORKBUDDY_BACKEND || "").trim().toLowerCase();
+  if (VALID_BACKENDS.includes(envBackend)) envDefaults.backend = envBackend;
+  if (env.WORKBUDDY_CDP_PORT !== undefined && String(env.WORKBUDDY_CDP_PORT).trim() !== "") {
+    const p = Number(env.WORKBUDDY_CDP_PORT);
+    if (Number.isFinite(p)) envDefaults.cdpPort = p;
+  }
+  const merged = {
+    ...DEFAULT_CONSOLE_CONFIG,
+    ...envDefaults,
+    ...persisted
+  };
+  if (!VALID_EDITIONS.includes(persisted.workerEdition) && envDefaults.workerEdition) {
+    merged.workerEdition = envDefaults.workerEdition;
+  }
+  if (!VALID_BACKENDS.includes(persisted.backend) && envDefaults.backend) {
+    merged.backend = envDefaults.backend;
+  }
+  if ((persisted.cdpPort === undefined || persisted.cdpPort === null || !Number.isFinite(Number(persisted.cdpPort))) && envDefaults.cdpPort !== undefined) {
+    merged.cdpPort = envDefaults.cdpPort;
+  }
+  return normalizeConsoleConfig(merged);
 }
 
 export function saveConsoleConfig(patch = {}) {

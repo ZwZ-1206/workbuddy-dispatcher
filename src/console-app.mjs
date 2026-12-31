@@ -88,7 +88,7 @@ function stabilizeChildSession(next) {
 }
 
 function isEditingCheckinTime() {
-  return document.activeElement?.id === "checkinTime";
+  return document.hasFocus() && document.activeElement?.id === "checkinTime";
 }
 
 function getCheckinBadgeText(checkin) {
@@ -828,9 +828,12 @@ function bindEvents(totalPages) {
       clearTimeout(checkinTimeTimer);
       const timeVal = String(raw || "").trim();
       if (!/^([01]\d|2[0-3]):([0-5]\d)$/.test(timeVal)) return;
+      pendingTimeVal = timeVal;
       // Chromium fires change after the 1st typed digit; debounce so 2-digit entry never loses focus
       checkinTimeTimer = setTimeout(() => {
-        commitTime(document.getElementById("checkinTime")?.value || timeVal);
+        const val = pendingTimeVal || document.getElementById("checkinTime")?.value || timeVal;
+        pendingTimeVal = null;
+        commitTime(val);
       }, 1200);
     };
 
@@ -845,7 +848,8 @@ function bindEvents(totalPages) {
     timeInput.addEventListener("blur", (e) => {
       clearTimeout(checkinTimeTimer);
       checkinTimeTimer = null;
-      const val = e.currentTarget.value;
+      const val = pendingTimeVal || e.currentTarget.value;
+      pendingTimeVal = null;
       setTimeout(() => {
         if (isEditingCheckinTime()) return;
         const triggered = commitTime(val);
@@ -883,6 +887,28 @@ function updateAdaptiveGrid() {
 }
 
 window.addEventListener("resize", updateAdaptiveGrid);
+
+let pendingTimeVal = null;
+window.addEventListener("blur", () => {
+  if (checkinTimeTimer) {
+    clearTimeout(checkinTimeTimer);
+    checkinTimeTimer = null;
+  }
+  let triggered = false;
+  if (pendingTimeVal) {
+    const timeVal = pendingTimeVal;
+    pendingTimeVal = null;
+    const savedTime = appState?.checkin?.time || "21:30";
+    if (/^([01]\d|2[0-3]):([0-5]\d)$/.test(timeVal) && timeVal !== savedTime) {
+      saveCheckin({ enabled: Boolean(appState?.checkin?.enabled), time: timeVal });
+      triggered = true;
+    }
+  }
+  if (!triggered && pendingRenderAfterTimeBlur) {
+    pendingRenderAfterTimeBlur = false;
+    render();
+  }
+});
 
 function refreshFrameAge() {
   const stage = document.getElementById("stageWrap");
@@ -935,6 +961,8 @@ async function apiFetch(url, opts = {}) {
   if (wbAuthKey) headers.set("X-WB-Key", wbAuthKey);
   const res = await fetch(url, { ...opts, headers });
   if (res.status === 401) {
+    wbAuthKey = "";
+    try { sessionStorage.removeItem("wb_auth_key"); } catch {}
     throw Object.assign(new Error("unauthorized"), { status: 401 });
   }
   return res;
@@ -974,6 +1002,7 @@ async function refreshState(manual = false) {
 
 async function savePatch(patch) {
   const myEpoch = ++stateEpoch;
+  const startCheckinEpoch = checkinEpoch;
   configInFlight += 1;
   const prev = appState?.config;
   if (appState && prev) {
@@ -990,7 +1019,11 @@ async function savePatch(patch) {
     monitorError = "";
   }
   saving = true;
-  render();
+  if (isEditingCheckinTime()) {
+    pendingRenderAfterTimeBlur = true;
+  } else {
+    render();
+  }
 
   try {
     let nextState = null;
@@ -1015,6 +1048,9 @@ async function savePatch(patch) {
     if (myEpoch !== stateEpoch) return;
     if (nextState) {
       const stabilized = stabilizeChildSession(nextState);
+      if ((checkinInFlight > 0 || checkinEpoch !== startCheckinEpoch) && appState?.checkin) {
+        stabilized.checkin = appState.checkin;
+      }
       appState = stabilized;
       lastSig = stateSignature(stabilized);
     }
@@ -1025,15 +1061,20 @@ async function savePatch(patch) {
     showToast(err?.status === 401 ? "未授权，请用带密钥链接打开" : "保存失败");
   } finally {
     configInFlight = Math.max(0, configInFlight - 1);
+    saving = configInFlight + checkinInFlight > 0;
     if (myEpoch === stateEpoch) {
-      saving = false;
-      render();
+      if (isEditingCheckinTime()) {
+        pendingRenderAfterTimeBlur = true;
+      } else {
+        render();
+      }
     }
   }
 }
 
 async function saveCheckin(patch) {
   const myCheckinEpoch = ++checkinEpoch;
+  const startStateEpoch = stateEpoch;
   checkinInFlight += 1;
   const prev = appState?.checkin;
   if (appState) {
@@ -1070,7 +1111,7 @@ async function saveCheckin(patch) {
     if (myCheckinEpoch !== checkinEpoch) return;
     if (nextState) {
       const stabilized = stabilizeChildSession(nextState);
-      if (configInFlight === 0) {
+      if (configInFlight === 0 && stateEpoch === startStateEpoch) {
         appState = stabilized;
       } else if (appState && stabilized.checkin) {
         appState.checkin = stabilized.checkin;
@@ -1085,8 +1126,8 @@ async function saveCheckin(patch) {
     showToast(/not found|unknown tool/i.test(msg) ? "后端未重载，请先刷新 MCP 服务器" : "定时任务更新失败");
   } finally {
     checkinInFlight = Math.max(0, checkinInFlight - 1);
+    saving = configInFlight + checkinInFlight > 0;
     if (myCheckinEpoch === checkinEpoch) {
-      saving = false;
       if (isEditingCheckinTime()) {
         pendingRenderAfterTimeBlur = true;
         syncCheckinMetaInPlace();
@@ -1477,7 +1518,7 @@ async function boot() {
   }
 
   if (isMcpApp) {
-    mcpApp = new App({ name: "WorkBuddy Console", version: "2.0.0" }, {});
+    mcpApp = new App({ name: "WorkBuddy Console", version: "2.0.1" }, {});
     mcpApp.ontoolresult = (result) => {
       if (result?.structuredContent) {
         applyState(result.structuredContent, false);

@@ -61,7 +61,7 @@ export async function probeFastDesktopStatusAsync(edition = "cn", exePath = null
           const m = line.match(/^"([^"]+)"/);
           if (!m) return false;
           const proc = m[1];
-          const isAi = /^WorkBuddyAI/i.test(proc);
+          const isAi = /^WorkBuddy\s*AI/i.test(proc);
           if (key === "ai") return isAi;
           return /^WorkBuddy/i.test(proc) && !isAi;
         });
@@ -106,7 +106,7 @@ export function probeFastDesktopStatus(edition = "cn", exePath = null) {
         const m = line.match(/^"([^"]+)"/);
         if (!m) return false;
         const proc = m[1];
-        const isAi = /^WorkBuddyAI/i.test(proc);
+        const isAi = /^WorkBuddy\s*AI/i.test(proc);
         if (key === "ai") return isAi;
         return /^WorkBuddy/i.test(proc) && !isAi;
       });
@@ -126,7 +126,7 @@ export function probeFastDesktopStatus(edition = "cn", exePath = null) {
  */
 async function runWin32InvisibleSend({ promptFile, exePath, edition = "cn", newChat = true }) {
   const isAi = edition === "ai";
-  const procPattern = isAi ? "WorkBuddyAI*" : "WorkBuddy*";
+  const procPattern = isAi ? "WorkBuddy*AI*" : "WorkBuddy*";
   const escapedPrompt = promptFile.replaceAll("'", "''");
   const escapedExe = (exePath || "").replaceAll("'", "''");
 
@@ -200,7 +200,7 @@ public class FastWin32 {
 
 function Find-WorkBuddyHwnd {
   $procs = Get-Process -Name '${procPattern}' -ErrorAction SilentlyContinue |
-    Where-Object { ($_.ProcessName -notmatch 'WorkBuddyAI' -or '${procPattern}' -eq 'WorkBuddyAI*') -and $_.MainWindowHandle -ne 0 }
+    Where-Object { ($_.ProcessName -notmatch 'WorkBuddy\\s*AI' -or ${isAi ? "$true" : "$false"}) -and $_.MainWindowHandle -ne 0 }
   $first = $procs | Select-Object -First 1
   if ($first) { return $first.MainWindowHandle }
   return [IntPtr]::Zero
@@ -331,7 +331,8 @@ finally {
  */
 async function checkAndConfirmCreditBannerBackground({ edition = "cn" } = {}) {
   if (!IS_WIN) return { checked: false, confirmed: false };
-  const procPattern = edition === "ai" ? "WorkBuddyAI*" : "WorkBuddy*";
+  const isAi = edition === "ai";
+  const procPattern = isAi ? "WorkBuddy*AI*" : "WorkBuddy*";
   const psOcr = `
 $ErrorActionPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -367,7 +368,7 @@ public class BgOcrWin {
 "@
 
 $proc = Get-Process -Name '${procPattern}' -ErrorAction SilentlyContinue |
-  Where-Object { ($_.ProcessName -notmatch 'WorkBuddyAI' -or '${procPattern}' -eq 'WorkBuddyAI*') -and $_.MainWindowHandle -ne 0 } |
+  Where-Object { ($_.ProcessName -notmatch 'WorkBuddy\\s*AI' -or ${isAi ? "$true" : "$false"}) -and $_.MainWindowHandle -ne 0 } |
   Select-Object -First 1
 if (-not $proc) { '{"checked":false,"confirmed":false}'; exit 0 }
 $hWb = $proc.MainWindowHandle

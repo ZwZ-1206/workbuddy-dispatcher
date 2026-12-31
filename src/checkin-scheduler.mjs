@@ -55,7 +55,7 @@ function writeHiddenVbsLauncher() {
     'Set sh = CreateObject("WScript.Shell")',
     `sh.Run """${nodeExe}"" ""${scriptPath}""", 0, False`
   ].join("\r\n");
-  fs.writeFileSync(VBS_FILE, vbs, "utf8");
+  fs.writeFileSync(VBS_FILE, "\uFEFF" + vbs, "utf16le");
   return VBS_FILE;
 }
 
@@ -65,6 +65,7 @@ async function queryWindowsTaskAsync() {
   }
 
   const psScript = `
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'SilentlyContinue'
 $t = Get-ScheduledTask -TaskName '${TASK_NAME}'
 if (-not $t) {
@@ -95,9 +96,10 @@ $act = $t.Actions | Select-Object -First 1
 `;
 
   try {
+    const encoded = Buffer.from(psScript, "utf16le").toString("base64");
     const { stdout } = await execFileP(
       "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-Command", psScript],
+      ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
       { encoding: "utf8", windowsHide: true, timeout: 8000 }
     );
     const out = String(stdout || "").trim();

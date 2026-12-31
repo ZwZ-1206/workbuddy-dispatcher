@@ -45,6 +45,7 @@ function firstExisting(candidates) {
 async function findWindowsDesktopExeFromRegistryAsync(edition = "cn") {
   if (!IS_WIN) return null;
   const psScript = `
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $roots = @(
   'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',
   'HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',
@@ -67,9 +68,10 @@ foreach ($it in $items) {
 }
 `;
   try {
+    const encoded = Buffer.from(psScript, "utf16le").toString("base64");
     const { stdout } = await execFileP(
       "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-Command", psScript],
+      ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
       { encoding: "utf8", windowsHide: true, timeout: 6000 }
     );
     const out = String(stdout || "").trim();
@@ -155,7 +157,7 @@ export function resolveDesktopWorkBuddyExe(edition = "cn", env = process.env) {
       path.join(programFiles, "WorkBuddyAI", "WorkBuddyAI.exe"),
       path.join(programFiles, "WorkBuddy AI", "WorkBuddyAI.exe")
     ];
-    const ordered = cacheKey === "ai" ? [...aiCandidates, ...cnCandidates] : [...cnCandidates, ...aiCandidates];
+    const ordered = cacheKey === "ai" ? aiCandidates : cnCandidates;
     found = firstExisting(ordered);
     if (!found) {
       // Cache negative result briefly and trigger deduplicated async registry scan in background
@@ -173,7 +175,7 @@ export function resolveDesktopWorkBuddyExe(edition = "cn", env = process.env) {
       "/Applications/WorkBuddy AI.app/Contents/MacOS/WorkBuddy AI",
       path.join(home, "Applications", "WorkBuddy AI.app", "Contents", "MacOS", "WorkBuddy AI")
     ];
-    const ordered = cacheKey === "ai" ? [...aiCandidates, ...cnCandidates] : [...cnCandidates, ...aiCandidates];
+    const ordered = cacheKey === "ai" ? aiCandidates : cnCandidates;
     found = firstExisting(ordered);
   }
 
@@ -325,11 +327,10 @@ function resolveBundledWorkBuddy(edition, desktopExePath, env = process.env) {
  * - Optional (`WORKBUDDY_BACKEND=cli`): Headless CLI (`WORKBUDDY_CLI_PATH` -> global `codebuddy` -> bundled sidecar).
  */
 export function resolveWorkBuddyInstall(env = process.env) {
-  const consoleCfg = loadConsoleConfig();
-  const editionRaw = String(consoleCfg.workerEdition || env.WORKBUDDY_EDITION || "cn").trim().toLowerCase();
-  const edition = editionRaw === "ai" ? "ai" : "cn";
-  const backendPref = String(consoleCfg.backend || env.WORKBUDDY_BACKEND || "cdp").trim().toLowerCase();
-  const cdpPort = clampInt(consoleCfg.cdpPort ?? env.WORKBUDDY_CDP_PORT, 9222, 1024, 65535);
+  const consoleCfg = loadConsoleConfig(env);
+  const edition = consoleCfg.workerEdition === "ai" ? "ai" : "cn";
+  const backendPref = String(consoleCfg.backend || "child").trim().toLowerCase();
+  const cdpPort = clampInt(consoleCfg.cdpPort, 9222, 1024, 65535);
   const desktopExePath = resolveDesktopWorkBuddyExe(edition, env);
 
   const tierDefaults = DEFAULT_TIERS[edition] || DEFAULT_TIERS.cn;

@@ -1,4 +1,4 @@
-# workbuddy-dispatcher (v2.0.0 · 跨代反杀版！)
+# workbuddy-dispatcher (v2.0.1 · 跨代反杀版！)
 
 把全仓扫描、多文档归纳、本地已登录 Chrome 调研这些重体力活外包给本地 WorkBuddy / CodeBuddy，替主 AI 省额度的本地 MCP 调度插件 + 双端玻璃态控制台
 
@@ -91,7 +91,21 @@ npm run build:ui
 
 ### 3. 接入 MCP
 
-**Antigravity / Cursor / DeepSeek Harness (`mcp_config.json`)**
+**Antigravity（推荐直接走第 4 步 `npm run install:plugin`，一步配好 MCP + 侧边栏控制台 + 路由 Skill，无需再手动改全局 `mcp_config.json`，避免重复启动双进程）**
+
+**DeepSeek Harness / 手动配置 Antigravity (`mcp_config.json`)**
+```json
+{
+  "mcpServers": {
+    "workbuddy-dispatcher": {
+      "command": "node",
+      "args": ["/absolute/path/to/workbuddy-dispatcher/src/index.mjs"]
+    }
+  }
+}
+```
+
+**Cursor (`~/.cursor/mcp.json` 或项目级 `.cursor/mcp.json`)**
 ```json
 {
   "mcpServers": {
@@ -115,9 +129,26 @@ command = "node"
 args = ["/absolute/path/to/workbuddy-dispatcher/src/index.mjs"]
 ```
 
-### 4. 打开控制台
+### 4. 装上配套分流 Skill（强烈推荐，让主 AI 学会自己省额度！）
+只接 MCP 时主模型能看见工具，但不知道什么时候该派单、什么时候小活别派、以及 Chrome 后台调研的 4 条静默红线，把仓库自带的通用 `skills/delegate-workbuddy/SKILL.md` 装上才算真正开箱即用：
+
+- **Antigravity 一键整包插件**（MCP + 侧边栏控制台 + 路由 Skill 一步到位）：
+  ```bash
+  npm run install:plugin
+  ```
+- **通用多宿主自动装 Skill**（仅安装路由 Skill，不写 MCP 配置，自动识别本机已装的 Antigravity / Claude Code / Codex / Cursor）：
+  ```bash
+  npm run install:skill
+  ```
+- **按客户端单独装 Skill**：
+  - Claude Code：`node scripts/install-plugin.mjs --target claude`（写到 `~/.claude/skills/delegate-workbuddy/`）
+  - Codex CLI：`node scripts/install-plugin.mjs --target codex`（写到 `~/.codex/skills/delegate-workbuddy/`）
+  - Cursor：`node scripts/install-plugin.mjs --target cursor`（写到 `~/.cursor/skills/delegate-workbuddy/`）
+  - 其他宿主（DeepSeek Harness 等）：直接把 `skills/delegate-workbuddy/SKILL.md` 放进自己的 skills 目录即可
+
+### 5. 打开控制台
 - Antigravity：点侧边栏的 **「WorkBuddy 控制台」**，下方直接就是实时 **「离屏监工」** 视窗！
-- 其他客户端：调用 `open_workbuddy_console` 获取带一次性密钥 `#k=...` 的本地独立控制台链接（监听 `127.0.0.1:18765`，端口被占自动顺延），也可运行 `scripts/open-console-window.ps1` 开独立窗口
+- 其他客户端：调用 `open_workbuddy_console` 获取带一次性密钥 `#k=...` 的本地独立控制台链接（监听 `127.0.0.1:18765`，端口被占自动顺延），也可运行 `.\scripts\open-console-window.ps1 -Url "http://127.0.0.1:18765/#k=..."` 开独立窗口
 
 ---
 

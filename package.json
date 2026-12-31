@@ -1,6 +1,6 @@
 {
   "name": "workbuddy-dispatcher",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Local stdio MCP server and glassmorphic control console with embedded live viewport for dispatching heavy tasks to WorkBuddy/CodeBuddy via zero-focus Windows Child Sessions (with Win11 Home fallback, Electron CDP, and headless CLI)",
   "license": "MIT",
   "type": "module",
@@ -24,7 +24,9 @@
   ],
   "scripts": {
     "start": "node src/index.mjs",
-    "build:ui": "node scripts/build-console.mjs"
+    "build:ui": "node scripts/build-console.mjs",
+    "install:plugin": "node scripts/install-plugin.mjs",
+    "install:skill": "node scripts/install-plugin.mjs --target all"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.7.5",

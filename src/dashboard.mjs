@@ -404,6 +404,21 @@ try {
   }
 } catch {}
 
+let activeEs = null;
+function markUnauthorized() {
+  try { sessionStorage.removeItem("wb_auth_key"); } catch {}
+  wbAuthKey = "";
+  if (activeEs) {
+    try { activeEs.close(); } catch {}
+    activeEs = null;
+  }
+  const conn = document.getElementById("conn");
+  if (conn) {
+    conn.textContent = "访问密钥已过期，请从控制台链接重新打开";
+    conn.className = "conn";
+  }
+}
+
 function connectSse() {
   const conn = document.getElementById("conn");
   if (!wbAuthKey) {
@@ -412,6 +427,7 @@ function connectSse() {
     return;
   }
   const es = new EventSource("/events?k=" + encodeURIComponent(wbAuthKey));
+  activeEs = es;
   es.onopen = () => {
     conn.textContent = "SSE 实时已连接";
     conn.className = "conn live";
@@ -423,6 +439,10 @@ function connectSse() {
     } catch {}
   });
   es.onerror = () => {
+    if (es.readyState === EventSource.CLOSED) {
+      markUnauthorized();
+      return;
+    }
     conn.textContent = "SSE 重连中...";
     conn.className = "conn";
   };
@@ -430,8 +450,15 @@ function connectSse() {
 
 if (wbAuthKey) {
   fetch("/api/state", { headers: { "X-WB-Key": wbAuthKey } })
-    .then((r) => r.json())
-    .then((d) => { appState = d; render(); })
+    .then((r) => {
+      if (r.status === 401) {
+        markUnauthorized();
+        return null;
+      }
+      if (!r.ok) return null;
+      return r.json();
+    })
+    .then((d) => { if (d && d.ok !== false) { appState = d; render(); } })
     .catch(() => {});
 }
 connectSse();
@@ -970,8 +997,10 @@ function createNoopDashboard() {
     enabled: false,
     port: null,
     url: null,
+    baseUrl: null,
     historyFile: getHistoryFilePath(),
     getSnapshot: () => ({ status: "IDLE", current: null, lastStatus: "IDLE", stats: {}, history: [], meta: {} }),
+    broadcast: () => {},
     onProgress: () => {},
     close: () => {}
   };

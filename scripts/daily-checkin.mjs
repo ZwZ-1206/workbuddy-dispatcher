@@ -145,6 +145,9 @@ class CdpClient {
   }
 
   async connect() {
+    if (typeof WebSocket !== "function") {
+      throw new Error("Global WebSocket is unavailable in this Node.js runtime");
+    }
     this.ws = new WebSocket(this.wsUrl);
     await new Promise((resolve, reject) => {
       this.ws.onopen = resolve;
@@ -294,7 +297,7 @@ public class CheckinOcrWin {
 "@
 
 $proc = Get-Process -Name 'WorkBuddy*' -ErrorAction SilentlyContinue |
-  Where-Object { $_.ProcessName -notmatch 'WorkBuddyAI' -and $_.MainWindowHandle -ne 0 } |
+  Where-Object { $_.ProcessName -notmatch 'WorkBuddy\s*AI' -and $_.MainWindowHandle -ne 0 } |
   Select-Object -First 1
 if (-not $proc) { '{"status":"NO_WINDOW"}'; exit 0 }
 $hWb = $proc.MainWindowHandle
@@ -529,7 +532,7 @@ try {
  * - Resets carousel slide before clicking claim button, then performs post-click OCR verification
  */
 async function tryChildSessionCheckin() {
-  const st = await probeChildSessionStatus(true);
+  let st = await probeChildSessionStatus(true);
   if (!st.installed || !st.childSessionsEnabled || !st.bgdeskPath) {
     return { available: false };
   }
@@ -537,6 +540,15 @@ async function tryChildSessionCheckin() {
     try {
       execFileSync(st.bgdeskPath, ["up"], { encoding: "utf8", windowsHide: true, timeout: 25_000 });
     } catch {
+      return { available: false };
+    }
+    const readyDeadline = Date.now() + 20_000;
+    while (Date.now() < readyDeadline) {
+      st = await probeChildSessionStatus(true);
+      if (st.ready) break;
+      await sleep(800);
+    }
+    if (!st.ready) {
       return { available: false };
     }
   }

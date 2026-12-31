@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * workbuddy-dispatcher v2.0.0 — Universal local stdio MCP server + Dual-Mode Control Console
+ * workbuddy-dispatcher v2.0.1 — Universal local stdio MCP server + Dual-Mode Control Console
  * - Works with Antigravity (native MCP App side-pane & sidebar console), DeepSeek Harness,
  *   Claude Code, Codex CLI, Cursor, and WorkBuddy self-orchestration (with anti-recursion guardrail).
  * - Default backend: Zero-disruption Windows Child Session (`desktop-childsession` via BgDesk, 0 focus loss).
@@ -53,11 +53,17 @@ process.on("unhandledRejection", (err) => {
 });
 process.stdin.on("end", () => { cleanup(); process.exit(0); });
 process.stdin.on("close", () => { cleanup(); process.exit(0); });
+process.stdout.on("error", () => { cleanup(); process.exit(0); });
 
-const server = new McpServer({
-  name: "workbuddy-dispatcher",
-  version: "2.0.0"
-});
+const server = new McpServer(
+  {
+    name: "workbuddy-dispatcher",
+    version: "2.0.1"
+  },
+  {
+    debouncedNotificationMethods: ["notifications/tools/list_changed"]
+  }
+);
 
 async function buildConsolePayload({ includeLivePreview = true, maxPreviewChars = 800, forceCheckinRefresh = false } = {}) {
   const install = resolveWorkBuddyInstall();
@@ -95,7 +101,7 @@ async function buildConsolePayload({ includeLivePreview = true, maxPreviewChars 
     fastReady: Boolean(fastProbe?.ok),
     fastRunning: Boolean(fastProbe?.running),
     desktopExePath: install.desktopExePath,
-    dashboardUrl: dashboard.url,
+    dashboardUrl: dashboard.baseUrl || null,
     serverScriptPath: SERVER_SCRIPT_PATH,
     liveDashboard: snap?.liveDashboard || {
       status: snap?.status || "IDLE",
@@ -160,11 +166,14 @@ server.registerTool(
   },
   async () => {
     const payload = await buildConsolePayload({ includeLivePreview: true, maxPreviewChars: 800 });
+    const clientName = String(server.server.getClientVersion?.()?.name || "");
+    const allowAuthedLink = payload.config.brain !== "workbuddy" && !/workbuddy|codebuddy/i.test(clientName);
+    const consoleLink = allowAuthedLink ? (dashboard.url || "disabled") : (dashboard.baseUrl || "disabled");
     return {
       content: [
         {
           type: "text",
-          text: `WorkBuddy 控制台已就绪（大脑：${payload.config.brain} → 苦力：${payload.backend}/${payload.edition}，防套娃：${payload.config.antiRecursion ? "开启" : "关闭"}，最大并发：${payload.config.maxConcurrent}，独立窗口地址：${payload.dashboardUrl || "disabled"}）。`
+          text: `WorkBuddy 控制台已就绪（大脑：${payload.config.brain} → 苦力：${payload.backend}/${payload.edition}，防套娃：${payload.config.antiRecursion ? "开启" : "关闭"}，最大并发：${payload.config.maxConcurrent}，独立窗口地址：${consoleLink}）。`
         }
       ],
       structuredContent: payload
@@ -401,19 +410,24 @@ appOnlyTools.push(
 );
 
 // Enforce strict app-only isolation: hide & disable console_* tools on MCP hosts that do not support SEP-1865 UI
+// Fail-closed: disable all app-only tools BEFORE transport connect (zero tools/list_changed spam on non-UI hosts).
+// Re-enable them only after handshake confirms an MCP App-capable host (e.g. Antigravity).
+for (const tool of appOnlyTools) {
+  if (tool && typeof tool.disable === "function") tool.disable();
+}
+
 server.server.oninitialized = () => {
   try {
     const caps = server.server.getClientCapabilities?.();
     const clientName = String(server.server.getClientVersion?.()?.name || "");
-    if (!caps && !clientName) return;
     const supportsMcpApps =
       Boolean(getUiCapability(caps)) ||
       Boolean(caps?.experimental?.["io.modelcontextprotocol/ui"]) ||
       Boolean(caps?.extensions?.["com.google.antigravity/ui"]) ||
       /antigravity|jetski/i.test(clientName);
-    if (!supportsMcpApps) {
+    if (supportsMcpApps) {
       for (const tool of appOnlyTools) {
-        if (tool && typeof tool.disable === "function") tool.disable();
+        if (tool && typeof tool.enable === "function") tool.enable();
       }
     }
   } catch {}
@@ -461,7 +475,7 @@ server.tool(
               timeoutMs: install.timeoutMs,
               maxRework: install.maxRework,
               maxTurns: install.maxTurns,
-              dashboardUrl: dashboard.url,
+              dashboardUrl: dashboard.baseUrl || null,
               liveDashboard: {
                 status: payload.liveDashboard.status,
                 activeCount: payload.liveDashboard.activeCount,

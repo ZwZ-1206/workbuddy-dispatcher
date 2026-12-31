@@ -448,7 +448,7 @@ async function hasWorkBuddyInHostSession(edition = "cn", parentSession = null) {
     const wantAi = edition === "ai";
     return rows.some((r) => {
       if (r.sessId !== curSid) return false;
-      const isAi = /^WorkBuddyAI/i.test(r.proc);
+      const isAi = /^WorkBuddy\s*AI/i.test(r.proc);
       return wantAi ? isAi : /^WorkBuddy/i.test(r.proc) && !isAi;
     });
   } catch (err) {
@@ -1263,6 +1263,33 @@ export async function performChildSessionAction({
  * Send a prompt to Desktop WorkBuddy running inside the isolated Windows Child Session.
  * Marks `err.committed = true` strictly before sending Enter so callers never double-dispatch.
  */
+let bgdeskUpInFlight = null;
+
+async function ensureChildSessionUpSingleFlight(bgdeskPath) {
+  if (bgdeskUpInFlight) return bgdeskUpInFlight;
+  const p = (async () => {
+    await execFileP(bgdeskPath, ["up"], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 30_000
+    });
+    cachedProbeAt = 0;
+    const readyDeadline = Date.now() + 20_000;
+    while (Date.now() < readyDeadline) {
+      const s = await probeChildSessionStatus(true);
+      if (s.ready) return s;
+      await sleep(800);
+    }
+    const err = new Error("子会话启动后 20s 内未就绪（CHILD_NOT_READY），拒绝回退到主桌面");
+    err.code = "CHILD_NOT_READY";
+    throw err;
+  })().finally(() => {
+    if (bgdeskUpInFlight === p) bgdeskUpInFlight = null;
+  });
+  bgdeskUpInFlight = p;
+  return p;
+}
+
 export async function sendPromptViaChildSession({
   prompt,
   newChat = true,
@@ -1285,23 +1312,7 @@ export async function sendPromptViaChildSession({
     throw new Error("Windows Child Sessions not enabled");
   }
   if (!st.ready) {
-    await execFileP(st.bgdeskPath, ["up"], {
-      encoding: "utf8",
-      windowsHide: true,
-      timeout: 30_000
-    });
-    cachedProbeAt = 0;
-    const readyDeadline = Date.now() + 20_000;
-    while (Date.now() < readyDeadline) {
-      st = await probeChildSessionStatus(true);
-      if (st.ready) break;
-      await sleep(800);
-    }
-    if (!st.ready) {
-      const err = new Error("子会话启动后 20s 内未就绪（CHILD_NOT_READY），拒绝回退到主桌面");
-      err.code = "CHILD_NOT_READY";
-      throw err;
-    }
+    st = await ensureChildSessionUpSingleFlight(st.bgdeskPath);
   }
 
   const lock = await acquireIgnitionLock();

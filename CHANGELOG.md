@@ -4,6 +4,33 @@
 
 ---
 
+## [2.0.1] - 2026-12-31（通用分流 Skill + 三轮红队终审加固版）
+
+### 新增
+- **通用多宿主分流 Skill & 一键安装器（`skills/delegate-workbuddy/SKILL.md` + `scripts/install-plugin.mjs` + `plugin.json`）**：
+  - 仓库自带宿主无关的路由 Skill，支持 Antigravity、Claude Code、Codex CLI、Cursor 与 DeepSeek Harness 开箱即用，补齐无非阻塞定时器宿主的低频异步验收闭环
+  - 新增 `npm run install:skill`（仅装路由 Skill，避免与手动全局 MCP 配置双进程撞车）与 `npm run install:plugin`（Antigravity 一键整包安装：插件清单 + 图标 + Skill + 动态 `mcp_config.json`）
+  - 安装器自动剥离 Windows UTF-8 BOM、拒绝静默覆盖损坏的 JSON、保留用户已有 `mcpServers` 与自定义 `command`/`env`，全新安装写入空 `env: {}` 不锁死海外版模型
+
+### 修复与加固（经三轮红队审计 + 真机 stdio 冒烟实测）
+- **MCP 握手与鉴权纵深加固（`src/index.mjs`）**：
+  - 9 个内部 `console_*` 工具改为连接前默认 `.disable()`（fail-closed，非 UI 宿主 0 条通知），Antigravity 握手后开启并通过 `debouncedNotificationMethods` 将 `notifications/tools/list_changed` 折叠为至多 1 条
+  - `workbuddy_bridge_status` 与通用状态载荷仅返回无密钥 `dashboard.baseUrl`；`open_workbuddy_console` 同时校验持久化 `brain` 与 MCP 客户端身份，杜绝自驱模式提取 `#k=` 密钥绕过隔离
+  - 补充 `process.stdout` `EPIPE` 断管清理
+- **控制台并发保存与焦点修复（`src/console-app.mjs` + `src/dashboard.mjs`）**：
+  - `#checkinTime` 聚焦判定补齐 `document.hasFocus()` 并新增 `window` `blur` 监听，彻底修复点击 iframe 外或切窗口后编辑丢失与整页重绘永久冻结
+  - `savePatch` 与 `saveCheckin` 双向 epoch 对称保护与统一 `saving` 状态；独立页与兜底页遇到 `401` 均自动清理失效密钥并中止无效重连
+- **多版本严格隔离、环境变量与全异步化（`src/config.mjs` + `src/console-config.mjs` + `src/cdp-sender.mjs` + `src/fast-sender.mjs`）**：
+  - `resolveDesktopWorkBuddyExe` 严格隔离国内版 `cn` 与海外版 `ai` 路径，绝不跨版本互兜误杀进程或击穿子会话单实例互斥
+  - `loadConsoleConfig(env)` 融合环境变量默认值，修复干净机器配置 `WORKBUDDY_EDITION` / `WORKBUDDY_BACKEND` / `WORKBUDDY_CDP_PORT` 无效及 UI/后端状态割裂
+  - `cdp-sender.mjs` 清空全部同步 `execFileSync`、按当前 `SessionId` 停止进程、`reconnectWorkBuddyCdp` 全程持 `ignition.lock` 且持锁后二次探活、补齐 Node 20 `WebSocket` 守卫；全仓库统一 `/^WorkBuddy\s*AI/i` 带空格进程名识别
+- **签到、并发互斥与中文路径修复（`src/checkin-scheduler.mjs` + `scripts/daily-checkin.mjs` + `src/child-session-sender.mjs` + `src/dispatcher.mjs` + `scripts/open-console-window.ps1`）**：
+  - 定时签到 `.vbs` 改用带 BOM 的 `UTF-16LE` 写入，注册表与计划任务查询统一设 UTF-8 输出并走 `-EncodedCommand`，彻底兼容中文用户名与中文目录
+  - `daily-checkin.mjs` 补齐 `bgdesk up` 后 20s `ready` 轮询；`child-session-sender.mjs` 单飞串行化 `bgdesk up`；`dispatcher.mjs` 拦截并发同名 `reportFile` 互相踩踏并幂等释放异步计数
+  - `open-console-window.ps1` 强制校验本地 loopback `#k=` 密钥并正确转义含空格 profile 路径
+
+---
+
 ## [2.0.0] - 2026-12-31（Zero-Disruption Child Session Edition · 绝地反杀版）
 
 > 背景：在真机实测证伪 UIA 无障碍树与 `PostMessageW` 后台盲发后，转向微软官方 Windows Child Sessions (`WTSEnableChildSessions`) + 开源 [BgDesk](https://github.com/enwong93-sketch/background-computer-use)（MIT），在 100% 合规不改官方安装包的前提下，从隐身性、响应延迟到安全隔离全面超越曾经的 v1.5.0 巅峰

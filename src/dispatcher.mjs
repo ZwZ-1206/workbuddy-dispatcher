@@ -13,6 +13,7 @@ const IS_WIN = process.platform === "win32";
 const MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 const MIN_REPORT_BYTES = 40;
 let inFlightCount = 0;
+const inFlightReportPaths = new Set();
 
 /**
  * Resolve and confine cwd & reportFile strictly inside cwd (no path traversal or symlink escape).
@@ -433,6 +434,18 @@ export async function executeDispatchLoop({
   }
 
   const scoped = resolveScopedPaths(cwd, reportFile);
+  const reportKey = IS_WIN ? scoped.resolvedReport.toLowerCase() : scoped.resolvedReport;
+  if (inFlightReportPaths.has(reportKey)) {
+    return {
+      status: "REPORT_FILE_CONFLICT",
+      handoffRequired: false,
+      backend: effectiveBackend,
+      reportFile: scoped.reportRelPosix,
+      reportPath: scoped.resolvedReport,
+      error: `Another in-flight WorkBuddy task is already writing to "${scoped.reportRelPosix}". Pass a distinct reportFile for each parallel task.`
+    };
+  }
+
   let selectedModel =
     (modelOverride && String(modelOverride).trim()) ||
     (tier === "flagship" ? install.models.flagship : install.models.free);
@@ -450,11 +463,13 @@ export async function executeDispatchLoop({
   let sessionId = null;
   const history = [];
   inFlightCount += 1;
+  inFlightReportPaths.add(reportKey);
   let releasedInFlight = false;
   const releaseInFlight = () => {
     if (releasedInFlight) return;
     releasedInFlight = true;
     inFlightCount = Math.max(0, inFlightCount - 1);
+    inFlightReportPaths.delete(reportKey);
   };
 
   try {
@@ -514,6 +529,7 @@ export async function executeDispatchLoop({
             newChat: !isRework,
             port: install.cdpPort,
             exePath: install.desktopExePath,
+            edition: install.edition,
             autoConfirmCredits: install.autoConfirmCredits
           });
         }
@@ -557,13 +573,20 @@ export async function executeDispatchLoop({
         // Transfer in-flight ownership to the async background watcher so concurrency stays accurate
         const asyncWatchMs = Math.max(timeoutMs, 30 * 60 * 1000);
         releasedInFlight = true; // Prevent synchronous finally block from releasing early
+        let releasedAsync = false;
+        const releaseAsync = () => {
+          if (releasedAsync) return;
+          releasedAsync = true;
+          inFlightCount = Math.max(0, inFlightCount - 1);
+          inFlightReportPaths.delete(reportKey);
+        };
         waitForCdpReport({
           reportPath: scoped.resolvedReport,
           startedAtMs,
           timeoutMs: asyncWatchMs,
           strictSections
         }).then(async (waitedAsync) => {
-          inFlightCount = Math.max(0, inFlightCount - 1);
+          releaseAsync();
           const creditsUsed = await readLatestCreditsUsed({
             backend: effectiveBackend,
             port: install.cdpPort,
@@ -591,7 +614,7 @@ export async function executeDispatchLoop({
             error: waitedAsync.check.ok ? null : "Async watch timed out waiting for report file"
           });
         }).catch(() => {
-          inFlightCount = Math.max(0, inFlightCount - 1);
+          releaseAsync();
         });
 
         return {

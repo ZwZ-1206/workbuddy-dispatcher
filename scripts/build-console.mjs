@@ -83,6 +83,66 @@ const html = `<!doctype html>
     --d1:120ms; --d2:180ms; --d3:280ms;
   }
 
+  /* 浅色自适应毛玻璃主题（供 DSH 浅色模式等浅色宿主使用，不影响 Antigravity 暗色壁纸） */
+  html[data-wb-theme="light"] {
+    color-scheme: light;
+    --t1: #181B23;
+    --t2: #4B5565;
+    --t3: #7A8394;
+    --line: rgba(15,23,42,.13);
+    --line-2: rgba(15,23,42,.08);
+    --glass-1: rgba(255,255,255,.84);
+    --glass-2: rgba(255,255,255,.96);
+    --glass-3: rgba(15,23,42,.04);
+    --well: rgba(15,23,42,.042);
+    --hl: inset 0 1px 0 0 rgba(255,255,255,.90);
+    --hl-2: inset 0 1px 0 0 #FFFFFF;
+    --sh-1: 0 1px 2px rgba(15,23,42,.05), 0 8px 22px -14px rgba(15,23,42,.14);
+    --sh-2: 0 2px 6px rgba(15,23,42,.07), 0 14px 28px -14px rgba(15,23,42,.18);
+    --accent: #5562EB;
+    --accent-bg: rgba(85,98,235,.10);
+    --accent-line: rgba(85,98,235,.40);
+    --ring: 0 0 0 1px var(--accent-line), 0 0 0 4px rgba(85,98,235,.12);
+    --glow: var(--ring), 0 8px 22px -10px rgba(85,98,235,.32);
+    --run: #0284C7;
+    --ok: #059669;
+    --fail: #DC2626;
+    --warn: #D97706;
+    --run-bg: rgba(2,132,199,.10);
+    --ok-bg: rgba(5,150,105,.10);
+    --fail-bg: rgba(220,38,38,.10);
+    --warn-bg: rgba(217,119,6,.10);
+    --run-line: rgba(2,132,199,.36);
+    --fail-line: rgba(220,38,38,.36);
+    --warn-line: rgba(217,119,6,.34);
+  }
+  html[data-wb-theme="light"]:not(.embedded) body {
+    background: radial-gradient(900px 420px at 12% -10%, rgba(85,98,235,.07), transparent 60%), #F6F7F9;
+  }
+  html[data-wb-theme="light"] .time-input { color-scheme: light; box-shadow: inset 0 1px 2px rgba(15,23,42,.07); }
+  html[data-wb-theme="light"] .stepper,
+  html[data-wb-theme="light"] .seg { box-shadow: inset 0 1px 2px rgba(15,23,42,.06); }
+  html[data-wb-theme="light"] .seg-btn.on { box-shadow: 0 1px 2px rgba(15,23,42,.10), 0 0 0 1px rgba(15,23,42,.06); }
+  html[data-wb-theme="light"] .tile::after {
+    background: radial-gradient(180px circle at var(--mx, 50%) var(--my, 0%), rgba(85,98,235,.06), transparent 65%);
+  }
+  html[data-wb-theme="light"] .stage-wrap {
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.7), 0 6px 20px -12px rgba(15,23,42,.20);
+  }
+  html[data-wb-theme="light"] .stage-age {
+    color: #F8FAFC;
+    background: rgba(15,23,42,.68);
+  }
+  html[data-wb-theme="light"] .toast {
+    background: rgba(255,255,255,.92);
+  }
+  html[data-wb-theme="light"] ::-webkit-scrollbar-thumb {
+    background: rgba(15,23,42,.16);
+  }
+  html[data-wb-theme="light"] ::-webkit-scrollbar-thumb:hover {
+    background-color: rgba(15,23,42,.28);
+  }
+
   /* 底座与材质 */
   * { box-sizing: border-box; }
   html, body { background: transparent; }

@@ -449,8 +449,15 @@ export async function executeDispatchLoop({
   let selectedModel =
     (modelOverride && String(modelOverride).trim()) ||
     (tier === "flagship" ? install.models.flagship : install.models.free);
-  const maxRework = Number.isInteger(maxReworkOverride) ? maxReworkOverride : install.maxRework;
-  const timeoutMs = Number.isInteger(timeoutMsOverride) ? timeoutMsOverride : install.timeoutMs;
+  const isPresent = (v) => v !== undefined && v !== null && !(typeof v === "string" && v.trim() === "");
+  const rawMaxRework = isPresent(maxReworkOverride) && Number.isFinite(Number(maxReworkOverride))
+    ? Math.trunc(Number(maxReworkOverride))
+    : install.maxRework;
+  const maxRework = Math.max(0, Math.min(5, Number.isInteger(rawMaxRework) ? rawMaxRework : 2));
+  const rawTimeoutMs = isPresent(timeoutMsOverride) && Number.isFinite(Number(timeoutMsOverride))
+    ? Math.trunc(Number(timeoutMsOverride))
+    : install.timeoutMs;
+  const timeoutMs = Math.max(15_000, Math.min(600_000, Number.isInteger(rawTimeoutMs) ? rawTimeoutMs : 240_000));
   const maxAttempts = maxRework + 1;
 
   // Clean stale report before starting fresh

@@ -1,7 +1,7 @@
 {
   "name": "workbuddy-dispatcher",
   "displayName": "WorkBuddy 控制台",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "description": "Zero-disruption local WorkBuddy dispatcher & glassmorphic Control Console (Windows Child Session 0-focus engine, ~330ms WS live viewport, staggered parallel lock, and daily check-in).",
   "logo": "assets/logo.svg",
   "homepage": "https://github.com/ZwZ-1206/workbuddy-dispatcher",

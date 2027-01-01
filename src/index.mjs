@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * workbuddy-dispatcher v2.0.1 — Universal local stdio MCP server + Dual-Mode Control Console
+ * workbuddy-dispatcher v2.1.0 — Universal local stdio MCP server + Dual-Mode Control Console
  * - Works with Antigravity (native MCP App side-pane & sidebar console), DeepSeek Harness,
  *   Claude Code, Codex CLI, Cursor, and WorkBuddy self-orchestration (with anti-recursion guardrail).
  * - Default backend: Zero-disruption Windows Child Session (`desktop-childsession` via BgDesk, 0 focus loss).
@@ -58,7 +58,7 @@ process.stdout.on("error", () => { cleanup(); process.exit(0); });
 const server = new McpServer(
   {
     name: "workbuddy-dispatcher",
-    version: "2.0.1"
+    version: "2.1.0"
   },
   {
     debouncedNotificationMethods: ["notifications/tools/list_changed"]
@@ -452,6 +452,11 @@ server.tool(
       .default(1600)
       .describe("Maximum tail characters to return from Desktop WorkBuddy's live transcript.")
   },
+  {
+    readOnlyHint: true,
+    idempotentHint: true,
+    openWorldHint: false
+  },
   async ({ includeLivePreview = true, maxPreviewChars = 1600 } = {}) => {
     const install = resolveWorkBuddyInstall();
     const payload = await buildConsolePayload({ includeLivePreview, maxPreviewChars });
@@ -469,6 +474,7 @@ server.tool(
               maxConcurrent: install.maxConcurrent,
               cdpPort: install.cdpPort,
               cdpReachable: payload.cdpReachable,
+              childSession: payload.childSession,
               desktopExePath: install.desktopExePath,
               cliPath: install.cliPath,
               models: install.models,

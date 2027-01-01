@@ -16,7 +16,7 @@ if (-not $Url) {
     exit 1
   }
   $Url = "http://127.0.0.1:${Port}/#k=${Key}"
-} elseif ($Url -notmatch '^http://(127\.0\.0\.1|localhost):\d+/.*(#|&)k=[0-9a-fA-F]{16,}(&|$)') {
+} elseif ($Url -notmatch '^http://(127\.0\.0\.1|localhost):\d+/[A-Za-z0-9/?#&=_.-]*[#&]k=[0-9a-fA-F]{16,}(?:&[A-Za-z0-9=_.-]*)?$') {
   Write-Error "Provided -Url must be a local loopback URL with a valid #k=... access key fragment from 'open_workbuddy_console'."
   exit 1
 }

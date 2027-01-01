@@ -1,0 +1,4 @@
+# dsh-workbuddy-dispatcher bundle patch
+- insert:
+    - id: workbuddy-dispatcher
+      name: 'dsh-workbuddy-dispatcher'

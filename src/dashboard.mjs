@@ -612,7 +612,8 @@ export async function startDashboard(env = process.env) {
   function isSafeFetchSite(req) {
     const sfs = String(req.headers?.["sec-fetch-site"] || "").trim().toLowerCase();
     if (!sfs) return true;
-    return sfs === "same-origin" || sfs === "none";
+    // Allow "same-site" when embedded as a local loopback iframe inside DSH Desktop (exact Origin + 128-bit X-WB-Key still enforced)
+    return sfs === "same-origin" || sfs === "same-site" || sfs === "none";
   }
 
   function readJsonBody(req, limitBytes = 32768) {
@@ -662,16 +663,30 @@ export async function startDashboard(env = process.env) {
       return;
     }
 
-    // All API and SSE endpoints require same-origin fetch metadata + per-process X-WB-Key (or ?k= for EventSource)
-    if (!isSafeFetchSite(req)) {
-      res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
-      res.end("Forbidden: cross-site request");
-      return;
-    }
+    // All API and SSE endpoints require exact-port Host/Origin (already checked above)
+    // + 128-bit per-process X-WB-Key (or ?k= for EventSource).
+    // Note: when embedded in a local desktop shell iframe (e.g. DSH on localhost/app:// -> 127.0.0.1),
+    // Chromium sets Sec-Fetch-Site: cross-site due to ancestor origin mismatch even on same-origin iframe fetches.
+    // Checking the 128-bit secret key first guarantees only an authorized console instance passes.
     const providedKey =
       String(req.headers?.["x-wb-key"] || "").trim() ||
       (req.method === "GET" && urlPath === "/events" ? String(urlObj.searchParams.get("k") || "").trim() : "");
     if (!isValidAuthKey(providedKey)) {
+      // Same-origin console iframe inside desktop shells (e.g. DSH dsh-app://app -> 127.0.0.1)
+      // receives Sec-Fetch-Site: cross-site from Chromium. Return 401 (not 403) when the request
+      // provably comes from our own console origin so the iframe can trigger wb-auth-expired recovery.
+      const hasCustomAuthHeader = Boolean(String(req.headers?.["x-wb-key"] || "").trim());
+      const hasOwnOrigin = Boolean(String(req.headers?.origin || "").trim());
+      const referer = String(req.headers?.referer || "");
+      const hasOwnReferer =
+        referer.startsWith(`http://127.0.0.1:${boundPort}/`) ||
+        referer.startsWith(`http://localhost:${boundPort}/`);
+      const isOwnConsoleClient = hasCustomAuthHeader || hasOwnOrigin || hasOwnReferer;
+      if (!isOwnConsoleClient && !isSafeFetchSite(req)) {
+        res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("Forbidden: cross-site request");
+        return;
+      }
       res.writeHead(401, {
         "Content-Type": "application/json; charset=utf-8",
         "X-Content-Type-Options": "nosniff"
@@ -976,6 +991,7 @@ export async function startDashboard(env = process.env) {
     }
     sseClients.clear();
     try { server.close(); } catch {}
+    try { server.closeAllConnections?.(); } catch {}
   }
 
   return {

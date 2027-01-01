@@ -17,7 +17,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
-import { resolveDesktopWorkBuddyExe } from "./config.mjs";
+import { resolveDesktopWorkBuddyExe, resolveDesktopWorkBuddyExeAsync } from "./config.mjs";
 
 const execFileP = promisify(execFile);
 const IS_WIN = process.platform === "win32";
@@ -476,7 +476,8 @@ async function findWorkBuddyWindowInLayer(bgdeskPath, edition = "cn") {
 
 /**
  * Ensure Desktop WorkBuddy is running inside the isolated child session layer.
- * Uses `cmd.exe /c start "" "<exe>"` so WorkBuddy preserves the user's existing logged-in profile.
+ * Uses `bgdesk call launch` directly on the resolved executable path so WorkBuddy
+ * launches cleanly and preserves the user's existing logged-in profile.
  */
 export async function ensureWorkBuddyInChildSession({
   bgdeskPath,
@@ -501,42 +502,17 @@ export async function ensureWorkBuddyInChildSession({
     throw err;
   }
 
-  const resolvedExe = exePath || resolveDesktopWorkBuddyExe(edition);
+  const resolvedExe = exePath || (await resolveDesktopWorkBuddyExeAsync(edition));
   if (!resolvedExe || !fs.existsSync(resolvedExe)) {
     throw new Error("Desktop WorkBuddy executable not found");
   }
 
-  let launchExe = resolvedExe;
-  if (/WorkBuddy\.exe$/i.test(resolvedExe)) {
-    const versionsDir = path.join(path.dirname(resolvedExe), "versions");
-    if (fs.existsSync(versionsDir)) {
-      const dirs = fs
-        .readdirSync(versionsDir, { withFileTypes: true })
-        .filter((d) => d.isDirectory() && /^\d+(?:\.\d+)*$/.test(d.name))
-        .map((d) => d.name)
-        .sort((a, b) => {
-          const pa = a.split(".").map(Number);
-          const pb = b.split(".").map(Number);
-          for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-            const diff = (pb[i] || 0) - (pa[i] || 0);
-            if (diff !== 0) return diff;
-          }
-          return 0;
-        });
-      for (const ver of dirs) {
-        const candidate = path.join(versionsDir, ver, "WorkBuddy-app.exe");
-        if (fs.existsSync(candidate)) {
-          launchExe = candidate;
-          break;
-        }
-      }
-    }
-  }
-
-  await callBgDesk(bg, "launch", {
-    command: "cmd.exe",
-    args: `/c start "" "${launchExe}"`
+  const launchRes = await callBgDesk(bg, "launch", {
+    command: resolvedExe
   });
+  if (launchRes && launchRes.ok === false) {
+    throw new Error(`BgDesk launch failed: ${launchRes.error || "unknown error"}`);
+  }
 
   const deadline = Date.now() + 20_000;
   let win = null;
@@ -695,7 +671,10 @@ export async function inspectChildSessionViaOcr({ edition = "cn" } = {}) {
       creditsUsed,
       activeModel,
       rateLimitExhausted: /免费?额度暂时用尽|用量已超出频率限制/.test(compact),
-      creditConfirmPoint
+      creditConfirmPoint,
+      hasHomeBanner: /WorkBuddy.*(?:我帮你|有什么可以帮)|今天有什么可以帮|欢迎使用WorkBuddy/.test(compact),
+      hasProgressHint: /正在思考|思考中|生成中|停止生成/.test(compact),
+      compactText: compact.slice(0, 6000)
     };
   } catch {
     return { ok: false, reachable: false, creditsUsed: null, activeModel: null, creditConfirmPoint: null };
@@ -1338,17 +1317,25 @@ export async function sendPromptViaChildSession({
       const composerX = Math.round(wLeft + wWidth * 0.56);
       const composerY = Math.round(wTop + (newChat ? wHeight * 0.42 : wHeight * 0.86));
 
+      // Guard against stuck modifier keys (e.g. Alt stuck in RDP Child Session after host Alt+Tab)
+      // and dismiss any accidentally opened menu bar before sending Ctrl+N / Ctrl+V / Enter.
+      await callBgDesk(st.bgdeskPath, "key", { keys: "alt", input: "real" });
+      await sleep(50);
+      await callBgDesk(st.bgdeskPath, "key", { keys: "esc", input: "real" });
+      await sleep(70);
+
       if (newChat) {
+        // Click inside Electron WebContents top-center safe area (below native menu bar) so Ctrl+N reaches the renderer
         await callBgDesk(st.bgdeskPath, "click", {
-          x: Math.round(wLeft + wWidth * 0.50),
-          y: Math.round(wTop + 20),
+          x: Math.round(wLeft + wWidth * 0.56),
+          y: Math.round(wTop + 68),
           button: "left",
           count: 1,
           input: "real"
         });
-        await sleep(120);
+        await sleep(160);
         await callBgDesk(st.bgdeskPath, "key", { keys: "ctrl+n", input: "real" });
-        await sleep(320);
+        await sleep(420);
       }
 
       const clickRes = await callBgDesk(st.bgdeskPath, "click", {
@@ -1361,7 +1348,12 @@ export async function sendPromptViaChildSession({
       if (!clickRes?.ok) {
         throw new Error(`Child session click failed: ${clickRes?.error || "unknown"}`);
       }
-      await sleep(140);
+      await sleep(120);
+      // Clear any leftover draft in composer before pasting new prompt
+      await callBgDesk(st.bgdeskPath, "key", { keys: "ctrl+a", input: "real" });
+      await sleep(60);
+      await callBgDesk(st.bgdeskPath, "key", { keys: "backspace", input: "real" });
+      await sleep(80);
 
       // Chunk very long prompts so Windows CreateProcessW 32,767-char CLI arg limit is never exceeded
       const promptStr = String(prompt);
@@ -1374,6 +1366,8 @@ export async function sendPromptViaChildSession({
           chunks.push(promptStr.slice(i, i + MAX_CHUNK_CHARS));
         }
       }
+      const lineCount = (promptStr.match(/\n/g) || []).length;
+      const finalPasteWaitMs = Math.min(950, Math.max(260, 220 + Math.floor(promptStr.length / 6) + lineCount * 12));
       for (let i = 0; i < chunks.length; i++) {
         const clipRes = await callBgDesk(st.bgdeskPath, "clipboard_write", { text: chunks[i] });
         if (!clipRes?.ok) {
@@ -1384,7 +1378,11 @@ export async function sendPromptViaChildSession({
         if (!pasteRes?.ok) {
           throw new Error(`Child session paste failed: ${pasteRes?.error || "unknown"}`);
         }
-        await sleep(i < chunks.length - 1 ? 100 : 180);
+        const waitMs =
+          i < chunks.length - 1
+            ? Math.min(350, 120 + Math.floor(chunks[i].length / 100))
+            : finalPasteWaitMs;
+        await sleep(waitMs);
       }
 
       // Point of no return: once Enter is dispatched, never allow caller to fall back and re-send
@@ -1401,15 +1399,56 @@ export async function sendPromptViaChildSession({
       { exclusive: true }
     );
 
-    // Post-commit credit banner check & model OCR (non-fatal; never throws or triggers re-dispatch)
+    // Post-commit credit banner check, model OCR & guarded single-Enter retry (never re-pastes after commit)
     let creditConfirmed = false;
     let activeModel = null;
+    let ignitionConfirmed = !autoConfirmCredits;
+    let enterRetried = false;
+    const promptCompact = String(prompt).replace(/\s+/g, "");
+    const draftHead = promptCompact.slice(0, 16);
+    const draftTail = promptCompact.length > 16 ? promptCompact.slice(-16) : "";
+    const hasDraftOnScreen = (ocr) => {
+      if (!ocr?.ok) return false;
+      const text = String(ocr.compactText || "");
+      return (
+        (draftHead.length >= 4 && text.includes(draftHead)) ||
+        (draftTail.length >= 4 && text.includes(draftTail))
+      );
+    };
+    const isSentConfirmed = (ocr) => {
+      if (!ocr?.ok) return false;
+      if (ocr.creditConfirmPoint || ocr.hasProgressHint) return true;
+      if (!ocr.hasHomeBanner) return true;
+      if (!hasDraftOnScreen(ocr)) return true;
+      return false;
+    };
+
     if (autoConfirmCredits) {
       try {
         await sleep(4200);
-        const ocr = await inspectChildSessionViaOcr({ edition });
+        let ocr = await inspectChildSessionViaOcr({ edition });
         activeModel = ocr.activeModel || null;
-        if (ocr.creditConfirmPoint) {
+        if (ocr.ok) {
+          if (isSentConfirmed(ocr)) {
+            ignitionConfirmed = true;
+          } else if (ocr.hasHomeBanner && !ocr.hasProgressHint && hasDraftOnScreen(ocr)) {
+            // Draft is clearly still stuck inside the blank-home composer; send one guarded retry Enter (never re-paste)
+            const retryRes = await withChildInput(() =>
+              callBgDesk(st.bgdeskPath, "key", { keys: "enter", input: "real" })
+            );
+            if (retryRes?.ok) {
+              enterRetried = true;
+              frameCache = null;
+              await sleep(1400);
+              ocr = await inspectChildSessionViaOcr({ edition });
+              activeModel = ocr.activeModel || activeModel;
+              if (isSentConfirmed(ocr)) {
+                ignitionConfirmed = true;
+              }
+            }
+          }
+        }
+        if (ocr?.creditConfirmPoint) {
           const confirmClick = await withChildInput(() =>
             callBgDesk(st.bgdeskPath, "click", {
               x: ocr.creditConfirmPoint.x,
@@ -1428,7 +1467,8 @@ export async function sendPromptViaChildSession({
       ok: true,
       backend: "desktop-childsession",
       ignitionWaitedMs: lock.waitedMs,
-      ignitionConfirmed: true,
+      ignitionConfirmed,
+      enterRetried,
       launched: Boolean(res?.launched),
       creditConfirmed,
       activeModel

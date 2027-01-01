@@ -148,7 +148,7 @@ function installAntigravityPlugin() {
   };
   fs.writeFileSync(mcpConfigPath, JSON.stringify(mcpConfig, null, 2) + "\n", "utf8");
 
-  let version = "2.0.1";
+  let version = "2.1.0";
   try {
     version = JSON.parse(fs.readFileSync(SRC_PLUGIN_JSON, "utf8").replace(/^\uFEFF/, "")).version || version;
   } catch {}

@@ -4,14 +4,14 @@ description: >-
   Offload heavy read-only codebase exploration, multi-file audits, architecture
   analysis, long-log triage, and logged-in Chrome web/forum/docs research to
   the local `workbuddy-dispatcher` MCP server (`dispatch_workbuddy` /
-  `workbuddy_bridge_status` v2.0.1) via zero-disruption Windows Child Sessions
+  `workbuddy_bridge_status` v2.1.0) via zero-disruption Windows Child Sessions
   (`desktop-childsession`, 0 host focus/mouse/clipboard interference, with
   Win11 Home `desktop-fast`, `desktop-cdp`, and `cli` fallbacks and staggered
   parallel async dispatch). 适用场景：大仓库/多文件只读探路、全仓审计、长日志排查、
   省主模型额度派单 WorkBuddy、以及复用本地已登录 Chrome 扩展逛论坛/抓资料的网页调研任务。
 ---
 
-# Delegate Heavy Read-Only & Chrome Research Tasks to `workbuddy-dispatcher` (v2.0.1)
+# Delegate Heavy Read-Only & Chrome Research Tasks to `workbuddy-dispatcher` (v2.1.0)
 
 Follow these **four rules** across all sessions to save main-agent quota while keeping engineering quality, safety, and user experience rock-solid:
 

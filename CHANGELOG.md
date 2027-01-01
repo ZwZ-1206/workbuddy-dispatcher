@@ -4,6 +4,37 @@
 
 ---
 
+## [2.1.0] - 2027-01-01（跨年献礼 · DSH 原生 Cordis 插件 + 五端真机大满贯 + 全屏游戏免打扰）
+
+> 🎆 **2027 新年快乐！** 跨年零点顺手补上了打 CS2 踩出来的全屏游戏防打扰守卫，祝大家新的一年额度管饱、发版丝滑、排位连胜！
+
+### 新增
+- **DeepSeek Harness (DSH) 原生 Cordis 插件（`dsh-plugin/` + `scripts/install-dsh-plugin.mjs` + `npm run install:dsh`）**：
+  - 无需额外配置 MCP，一键挂载 DSH 原生右侧栏 **「WorkBuddy 控制台」** 标签页、对话顶栏 **`WorkBuddy`** 快捷入口、设置页专区，以及 3 个原生 DSH 工具（`dispatch_workbuddy`、`workbuddy_bridge_status`、`open_workbuddy_console`）
+  - 安装器将物理包壳稳定存放在 `~/.dsh/profiles/<profile>/.local-plugins/dsh-workbuddy-dispatcher/`（并通过相对 `file:` 依赖同步 `pnpm-lock.yaml` + 镜像到 `node_modules`），同时采用 Cordis v4 原生异步 `apply(ctx)` 入口与卸载竞态保护，规避 `pnpm` 自删与仓库移动导致 DSH 启动报错
+- **浅色/深色自适应控制台主题（`scripts/build-console.mjs` + `src/console-app.mjs` + `dsh-plugin/client.js`）**：
+  - 新增 `html[data-wb-theme="light"]` 浅色磨砂主题，DSH 内嵌 iframe 直接对接 DSH 原生 `data-ds-dark-theme` / `colorScheme` DOM 契约，经 `MutationObserver` + `postMessage` 实时同步深浅色切换；Antigravity 暗色透明壁纸体验保持 100% 不变
+  - `console-app.mjs` 自动检测内嵌 iframe 环境（`window.self !== window.top`）启用透明底座
+- **一键独立桌面控制台启动命令（`scripts/open-console.mjs` + `npm run console`）**：
+  - 为纯 WorkBuddy 自驱、Codex CLI、Claude Code 等无侧边栏宿主提供 Edge `--app=` 无边框原生桌面窗口，无需打包大体积 `.exe`，且 `#k=` 鉴权密钥全程不经过大模型
+- **全屏游戏免打扰签到守卫（`scripts/daily-checkin.mjs`）**：
+  - 定时签到拉起子会话前通过 Win32 `SHQueryUserNotificationState` 检测 `QUNS_RUNNING_D3D_FULL_SCREEN` / `QUNS_BUSY` / `QUNS_PRESENTATION_MODE`，打 CS2 等全屏游戏时自动静默跳过、绝不中途拉起 BgDesk 虚拟显示会话，退出全屏后由 30 分钟重试自动补领
+- **五端真机全链路实测通过**：
+  - 完成 **Antigravity、DeepSeek Harness (DSH)、Cursor (Grok Build)、Codex CLI (v0.155.1)、WorkBuddy 自驱** 五端真机联调（含自驱模式 10.5 秒 0 积分新标签页零递归闭环验证）
+
+### 修复与优化（含两轮红队终审加固）
+- **修复子会话冷启动 WorkBuddy 超时 & RDP 修饰键卡死假点火 Bug（`src/child-session-sender.mjs` + `src/config.mjs`）**：
+  - 改为直接通过 `bgdesk call launch` 启动主 `WorkBuddy.exe`（并立即检查 `launchRes.ok` + 补齐异步注册表 exe 解析），冷启动恢复至约 2 秒秒起
+  - 发单前自动释放 Windows RDP Child Session 中可能因主桌面 `Alt+Tab` 卡死的 `Alt` 修饰键、点击渲染区安全空白再发 `Ctrl+N` 并清空草稿；同时收紧 OCR 点火真校验与失败自愈兜底，彻底消除假点火与假阳性确认
+- **加固 DSH 路由鉴权与 401 自动恢复闭环（`dsh-plugin/index.mjs` + `src/dashboard.mjs` + `src/console-app.mjs` + `dsh-plugin/client.js`）**：
+  - `/workbuddy-dispatcher/info` 补齐 `GET`-only、`requestRejection`、loopback/`trustedHosts` 校验与同源拦截，去除错误栈泄露；DSH `open_workbuddy_console` 永远不向模型回显 `#k=`
+  - `dashboard.mjs` 在 `dsh-app://app` 内嵌 iframe 密钥过期/缺失时返回 `401` 而非 `403`，打通 `wb-auth-expired` 自动重拉刷新闭环；`close()` 补齐 `server.closeAllConnections?.()` 防止重载时端口漂移
+- **对齐 MCP 工具协议与参数边界（`src/index.mjs` + `src/dispatcher.mjs`）**：
+  - `workbuddy_bridge_status` 补齐 `annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false }` 与 `childSession` 状态摘要字段；统一钳制 `maxRework` / `timeoutMs` / `maxPreviewChars` 并过滤 `null`/空白串
+- 修复 `package.json` 中 `install:skill` 脚本参数，改为精确指向 `--skill-only`
+
+---
+
 ## [2.0.1] - 2026-12-31（通用分流 Skill + 三轮红队终审加固版）
 
 ### 新增

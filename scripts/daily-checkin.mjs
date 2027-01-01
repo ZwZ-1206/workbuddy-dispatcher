@@ -9,7 +9,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
 import { resolveDesktopWorkBuddyExe } from "../src/config.mjs";
 import { loadConsoleConfig } from "../src/console-config.mjs";
 import {
@@ -68,6 +69,60 @@ function writeState(patch) {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const execFileP = promisify(execFile);
+
+/**
+ * Query Windows SHQueryUserNotificationState to detect fullscreen Direct3D games
+ * (e.g. CS2 / AAA titles) or presentation mode so scheduled background check-in
+ * never wakes BgDesk / Child Sessions during gameplay.
+ * Returns { busy: boolean, state: number | null, label: string }.
+ */
+async function queryFullscreenGameState() {
+  if (process.platform !== "win32") {
+    return { busy: false, state: null, label: "NON_WIN" };
+  }
+  const ps = `
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class WbQuns {
+  [DllImport("shell32.dll")]
+  public static extern int SHQueryUserNotificationState(out int pquns);
+}
+'@
+$s = 0
+$hr = [WbQuns]::SHQueryUserNotificationState([ref]$s)
+if ($hr -eq 0) { Write-Output $s } else { Write-Output -1 }
+`;
+  try {
+    const { stdout } = await execFileP(
+      "powershell.exe",
+      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
+      { encoding: "utf8", windowsHide: true, timeout: 4000 }
+    );
+    const code = Number.parseInt(String(stdout || "").trim(), 10);
+    const labels = {
+      1: "QUNS_NOT_PRESENT",
+      2: "QUNS_BUSY",
+      3: "QUNS_RUNNING_D3D_FULL_SCREEN",
+      4: "QUNS_PRESENTATION_MODE",
+      5: "QUNS_ACCEPTS_NOTIFICATIONS",
+      6: "QUNS_QUIET_TIME",
+      7: "QUNS_APP"
+    };
+    const label = labels[code] || `UNKNOWN_${code}`;
+    // Skip on fullscreen D3D games (3), fullscreen exclusive apps (2), or presentation mode (4).
+    // Note: QUNS_NOT_PRESENT (1, lock screen / screensaver) is safe and allowed for silent check-in.
+    return {
+      busy: code === 2 || code === 3 || code === 4,
+      state: Number.isFinite(code) ? code : null,
+      label
+    };
+  } catch {
+    return { busy: false, state: null, label: "PROBE_ERROR" };
+  }
+}
 
 function findLatestWorkBuddyExe() {
   const baseExe = resolveDesktopWorkBuddyExe("cn");
@@ -686,6 +741,18 @@ async function main() {
   if (!FORCE && !DRY_RUN && state.lastSuccessDate === today) {
     log(`SKIP: 今日 (${today}) 已成功处理过每日签到（状态: ${state.lastStatus || "OK"}），跳过重复执行。`);
     return;
+  }
+
+  // Fullscreen game / presentation Do-Not-Disturb guard:
+  // Never spawn BgDesk Child Sessions while user is in a fullscreen D3D game (e.g. CS2),
+  // avoiding GPU/display topology disruption; next 30-min retry will claim once game exits.
+  if (!FORCE && !DRY_RUN) {
+    const quns = await queryFullscreenGameState();
+    if (quns.busy) {
+      log(`SKIP_FULLSCREEN_GAME: 检测到主桌面处于全屏游戏/演示模式 (${quns.label})，已静默跳过本次签到，退出全屏后将由下次定时重试自动补领。`);
+      writeState({ lastStatus: `SKIP_${quns.label}`, lastRunAt: localNowStr() });
+      return;
+    }
   }
 
   // Channel 0: Zero-disruption Windows Child Session (pixel-detected carousel dots + post-click verify)

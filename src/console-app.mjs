@@ -23,6 +23,34 @@ const WORKERS = [
 const BGDESK_INSTALL_CMD =
   "irm https://raw.githubusercontent.com/enwong93-sketch/background-computer-use/main/install.ps1 | iex";
 
+function applyRequestedTheme(theme) {
+  if (theme === "light" || theme === "dark") {
+    document.documentElement.dataset.wbTheme = theme;
+  }
+}
+
+let isEmbeddedFrame = false;
+try {
+  isEmbeddedFrame = window.self !== window.top;
+} catch {
+  isEmbeddedFrame = true;
+}
+
+try {
+  if (isEmbeddedFrame) {
+    document.documentElement.classList.add("embedded");
+  }
+  const initialTheme = new URLSearchParams(window.location.search).get("theme");
+  applyRequestedTheme(initialTheme);
+  window.addEventListener("message", (event) => {
+    if (window.parent === window || event.source !== window.parent) return;
+    const data = event?.data;
+    if (data && typeof data === "object" && data.type === "wb-theme") {
+      applyRequestedTheme(data.theme);
+    }
+  });
+} catch {}
+
 let appState = null;
 let lastSig = "";
 let stateEpoch = 0;
@@ -247,6 +275,9 @@ function showToast(msg) {
 
 function buildConfigSnippet(brain, scriptPath) {
   const p = (scriptPath || "/path/to/workbuddy-dispatcher/src/index.mjs").replaceAll("\\", "/");
+  if (brain === "dsh") {
+    return "npm run install:dsh  # 一键安装原生 DSH 插件（右侧栏控制台 + 3 个原生工具）";
+  }
   if (brain === "claude-code") {
     return `claude mcp add workbuddy-dispatcher -- node "${p}"`;
   }
@@ -262,6 +293,7 @@ function buildConfigSnippet(brain, scriptPath) {
       {
         mcpServers: {
           "workbuddy-dispatcher": {
+            type: "stdio",
             command: "node",
             args: [p],
             env: { WORKBUDDY_MAX_CONCURRENT: "3" }
@@ -938,9 +970,31 @@ setInterval(() => {
   refreshFrameAge();
 }, 1000);
 
-const isMcpApp = window.parent !== window;
+const hasStandaloneParam = new URLSearchParams(window.location.search).get("standalone") === "1";
+const hasStandaloneKeyInUrl = /(?:^#|&)k=[a-f0-9]+/i.test(String(window.location.hash || ""));
+let hasStoredStandaloneKey = false;
+try { hasStoredStandaloneKey = Boolean(sessionStorage.getItem("wb_auth_key")); } catch {}
+const isMcpApp = isEmbeddedFrame && !hasStandaloneParam && !hasStandaloneKeyInUrl && !hasStoredStandaloneKey;
 let mcpApp = null;
 let wbAuthKey = "";
+let sseSource = null;
+let authExpiredNotified = false;
+
+function handleAuthExpired() {
+  wbAuthKey = "";
+  try { sessionStorage.removeItem("wb_auth_key"); } catch {}
+  if (sseSource) {
+    try { sseSource.close(); } catch {}
+    sseSource = null;
+  }
+  monitorAuto = false;
+  monitorDisconnected = true;
+  monitorStale = true;
+  if (isEmbeddedFrame && !authExpiredNotified) {
+    authExpiredNotified = true;
+    try { window.parent?.postMessage({ type: "wb-auth-expired" }, "*"); } catch {}
+  }
+}
 
 function initStandaloneAuthKey() {
   if (isMcpApp) return;
@@ -961,9 +1015,11 @@ async function apiFetch(url, opts = {}) {
   if (wbAuthKey) headers.set("X-WB-Key", wbAuthKey);
   const res = await fetch(url, { ...opts, headers });
   if (res.status === 401) {
-    wbAuthKey = "";
-    try { sessionStorage.removeItem("wb_auth_key"); } catch {}
+    handleAuthExpired();
     throw Object.assign(new Error("unauthorized"), { status: 401 });
+  }
+  if (!res.ok) {
+    throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
   }
   return res;
 }
@@ -1436,7 +1492,7 @@ async function monitorLoop() {
 
 async function boot() {
   initStandaloneAuthKey();
-  document.documentElement.classList.toggle("embedded", isMcpApp);
+  document.documentElement.classList.toggle("embedded", isMcpApp || isEmbeddedFrame);
   updateAdaptiveGrid();
 
   document.addEventListener("visibilitychange", () => {
@@ -1518,7 +1574,7 @@ async function boot() {
   }
 
   if (isMcpApp) {
-    mcpApp = new App({ name: "WorkBuddy Console", version: "2.0.1" }, {});
+    mcpApp = new App({ name: "WorkBuddy Console", version: "2.1.0" }, {});
     mcpApp.ontoolresult = (result) => {
       if (result?.structuredContent) {
         applyState(result.structuredContent, false);
@@ -1536,16 +1592,26 @@ async function boot() {
     await refreshState(false);
     setInterval(() => refreshState(false), 5000);
   } else {
+    if (!wbAuthKey && isEmbeddedFrame) {
+      handleAuthExpired();
+      return;
+    }
     await refreshState(false);
     if (wbAuthKey) {
       try {
         const es = new EventSource(`/events?k=${encodeURIComponent(wbAuthKey)}`);
+        sseSource = es;
         es.addEventListener("state", (ev) => {
           if (configInFlight > 0 || checkinInFlight > 0) return;
           try {
             applyState(JSON.parse(ev.data), false);
           } catch {}
         });
+        es.onerror = () => {
+          if (!wbAuthKey || es.readyState === EventSource.CLOSED) {
+            handleAuthExpired();
+          }
+        };
       } catch {}
     }
   }

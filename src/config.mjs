@@ -108,8 +108,21 @@ function scheduleRegistryExeRefresh(cacheKey) {
  */
 export function warmupDesktopExeCache(env = process.env) {
   if (!IS_WIN) return Promise.resolve();
-  resolveDesktopWorkBuddyExe("cn", env);
-  return desktopRegistryInFlight.get("cn") || Promise.resolve();
+  let edition = "cn";
+  try {
+    const cfg = loadConsoleConfig(env);
+    if (cfg?.workerEdition === "ai") edition = "ai";
+  } catch {}
+  resolveDesktopWorkBuddyExe(edition, env);
+  return desktopRegistryInFlight.get(edition) || Promise.resolve();
+}
+
+export async function resolveDesktopWorkBuddyExeAsync(edition = "cn", env = process.env) {
+  const syncFound = resolveDesktopWorkBuddyExe(edition, env);
+  if (syncFound) return syncFound;
+  if (!IS_WIN) return null;
+  const cacheKey = edition === "ai" ? "ai" : "cn";
+  return await scheduleRegistryExeRefresh(cacheKey);
 }
 
 /**

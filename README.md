@@ -10,6 +10,8 @@ Windows only · 需要 WorkBuddy 桌面端 · Node 20+ · MIT
 
 <p align="center">
   <img src="./assets/demo-v2.1.gif" alt="workbuddy-dispatcher v2.1.0 实机演示：0 焦点派单、记事本打字零干扰、0 积分落盘与 DSH 原生玻璃态侧边栏" width="100%" />
+  <br />
+  <a href="https://www.bilibili.com/video/BV1EK2ezFE5R/">▶ 43 秒高清实机演示（B 站）</a>
 </p>
 
 v2 起 WorkBuddy 跑在 Windows Child Session（一个看不见的独立桌面会话）里，派单时主桌面的焦点、鼠标和剪贴板都不受影响；纯本地运行，不搞反代，不碰官方安装包和账号凭证

@@ -4,6 +4,8 @@
 
 Windows only · 需要 WorkBuddy 桌面端 · Node 20+ · MIT
 
+[![workbuddy-dispatcher MCP server](https://glama.ai/mcp/servers/ZwZ-1206/workbuddy-dispatcher/badges/score.svg)](https://glama.ai/mcp/servers/ZwZ-1206/workbuddy-dispatcher)
+
 > 🎆 **2027 新年快乐！** 祝各位新的一年少烧 Token、不出 Bug、多拿结果！
 
 <p align="center">
@@ -242,5 +244,3 @@ codex mcp add workbuddy-dispatcher -- node "/absolute/path/to/workbuddy-dispatch
 ## License
 
 [MIT](./LICENSE) · 完整演进史见 [CHANGELOG.md](./CHANGELOG.md)
-
-[![workbuddy-dispatcher MCP server](https://glama.ai/mcp/servers/ZwZ-1206/workbuddy-dispatcher/badges/score.svg)](https://glama.ai/mcp/servers/ZwZ-1206/workbuddy-dispatcher)

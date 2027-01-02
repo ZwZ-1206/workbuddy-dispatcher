@@ -196,11 +196,18 @@ export async function configureCheckin({ enabled, time } = {}) {
   if (nextEnabled) {
     const vbsPath = writeHiddenVbsLauncher();
     const escapedVbs = vbsPath.replaceAll("'", "''");
+    const [hh, mm] = nextTime.split(":").map(Number);
+    const minsUntilEndOfDay = Math.max(0, 23 * 60 + 50 - (hh * 60 + mm));
+    const repDurationMins = Math.min(180, minsUntilEndOfDay);
+    const repLine =
+      repDurationMins >= 30
+        ? `$trigger.Repetition = (New-ScheduledTaskTrigger -Once -At '${nextTime}' -RepetitionInterval (New-TimeSpan -Minutes 30) -RepetitionDuration (New-TimeSpan -Minutes ${repDurationMins})).Repetition`
+        : "";
     const psRegister = `
 $ErrorActionPreference = 'Stop'
 $action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument ('"' + '${escapedVbs}' + '"')
 $trigger = New-ScheduledTaskTrigger -Daily -At '${nextTime}'
-$trigger.Repetition = (New-ScheduledTaskTrigger -Once -At '${nextTime}' -RepetitionInterval (New-TimeSpan -Minutes 30) -RepetitionDuration (New-TimeSpan -Hours 3)).Repetition
+${repLine}
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
 Register-ScheduledTask -TaskName '${TASK_NAME}' -Action $action -Trigger $trigger -Settings $settings -Description 'WorkBuddy Daily 100-Credit Auto Check-in (managed by workbuddy-dispatcher)' -Force | Out-Null
 Enable-ScheduledTask -TaskName '${TASK_NAME}' | Out-Null

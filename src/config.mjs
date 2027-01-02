@@ -72,7 +72,7 @@ foreach ($it in $items) {
     const { stdout } = await execFileP(
       "powershell.exe",
       ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-      { encoding: "utf8", windowsHide: true, timeout: 6000 }
+      { encoding: "utf8", windowsHide: true, timeout: 15000 }
     );
     const out = String(stdout || "").trim();
     if (out && fs.existsSync(out)) return out;

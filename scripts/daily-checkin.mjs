@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
-import { resolveDesktopWorkBuddyExe } from "../src/config.mjs";
+import { resolveDesktopWorkBuddyExeAsync } from "../src/config.mjs";
 import { loadConsoleConfig } from "../src/console-config.mjs";
 import {
   acquireIgnitionLock,
@@ -124,8 +124,8 @@ if ($hr -eq 0) { Write-Output $s } else { Write-Output -1 }
   }
 }
 
-function findLatestWorkBuddyExe() {
-  const baseExe = resolveDesktopWorkBuddyExe("cn");
+async function findLatestWorkBuddyExe() {
+  const baseExe = await resolveDesktopWorkBuddyExeAsync("cn");
   if (baseExe) {
     const installDir = path.dirname(baseExe);
     const versionsDir = path.join(installDir, "versions");
@@ -591,6 +591,12 @@ async function tryChildSessionCheckin() {
   if (!st.installed || !st.childSessionsEnabled || !st.bgdeskPath) {
     return { available: false };
   }
+  // Resolve WorkBuddy.exe BEFORE waking BgDesk so cold-boot CPU spikes never cause
+  // registry lookup timeouts and we never spin up a child session if WorkBuddy is missing.
+  const preResolvedExe = await resolveDesktopWorkBuddyExeAsync("cn");
+  if (!preResolvedExe || !fs.existsSync(preResolvedExe)) {
+    throw new Error("Desktop WorkBuddy executable not found");
+  }
   if (!st.ready) {
     try {
       execFileSync(st.bgdeskPath, ["up"], { encoding: "utf8", windowsHide: true, timeout: 25_000 });
@@ -616,6 +622,7 @@ async function tryChildSessionCheckin() {
   try {
     const { window: win } = await ensureWorkBuddyInChildSession({
       bgdeskPath: st.bgdeskPath,
+      exePath: preResolvedExe,
       edition: "cn",
       parentSession: st.parentSession
     });
@@ -809,7 +816,7 @@ async function main() {
         }
         return;
       }
-      const exePath = findLatestWorkBuddyExe();
+      const exePath = await findLatestWorkBuddyExe();
       log(`LAUNCH: 正在后台启动 WorkBuddy (${exePath}) ...`);
       const child = spawn(exePath, [`--remote-debugging-port=${CDP_PORT}`], {
         detached: true,
